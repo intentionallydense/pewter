@@ -153,11 +153,16 @@ class PewterWebTests(unittest.TestCase):
             self.assertIn(f"'{ev_type}': {level}", init_js)
         self.assertIn("notifications: { room: 50 }", init_js)
         self.assertIn("fetchAuthenticatedBlobUrl", init_js)
+        self.assertIn("hasAuthorizationHeader", init_js)
+        self.assertIn("withBearerHeader", init_js)
+        self.assertIn("requestSession", init_js)
         self.assertIn("syncSwSession", init_js)
         self.assertIn("mountPewterVoiceButton", init_js)
         self.assertIn("/_pewter/transcribe", init_js)
         self.assertIn("syncSidebarThreadCards", init_js)
         self.assertIn("pewter-thread-drawer", init_js)
+        self.assertIn("openThreadListDrawer", init_js)
+        self.assertIn("sampleTimelineNameColors", init_js)
         self.assertIn("/relations/", init_js)
         self.assertIn("?dir=b&limit=100", init_js)
         self.assertIn("sanitizeMatrixHtml", init_js)
@@ -258,6 +263,22 @@ class PewterWebTests(unittest.TestCase):
           addEventListener: () => {{}},
         }};
         eval(code);
+        (async () => {{
+          // Verify direct Authorization: Bearer injection on same-homeserver v1 media download (Dc video/audio bug fix)
+          await window.fetch('https://pewter.intentiondense.net/_matrix/client/v1/media/download/pewter.intentiondense.net/vid123', {{ method: 'GET' }});
+          const mediaCall = sent.find(x => x.url.includes('/_matrix/client/v1/media/download/pewter.intentiondense.net/vid123'));
+          if (!mediaCall || !mediaCall.init || !mediaCall.init.headers || mediaCall.init.headers.Authorization !== 'Bearer tok123') {{
+            console.error('MISSING_MEDIA_BEARER', mediaCall);
+            process.exit(3);
+          }}
+          // Verify cross-origin URLs NEVER receive our Matrix Bearer token
+          await window.fetch('https://example.org/_matrix/client/v1/media/download/example.org/other', {{ method: 'GET' }});
+          const foreignCall = sent.find(x => x.url.includes('https://example.org/'));
+          if (!foreignCall || (foreignCall.init && foreignCall.init.headers && foreignCall.init.headers.Authorization)) {{
+            console.error('LEAKED_BEARER_TO_FOREIGN_ORIGIN', foreignCall);
+            process.exit(4);
+          }}
+        }})();
         setTimeout(() => {{
           const tree = qa.children[1];
           const cardList = tree && tree.children[1];

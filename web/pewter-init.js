@@ -72,6 +72,20 @@
     navigator.serviceWorker.addEventListener('controllerchange', function () {
       syncSwSession();
     });
+    navigator.serviceWorker.addEventListener('message', function (ev) {
+      var data = ev && ev.data;
+      if (data && data.type === 'requestSession') {
+        syncSwSession();
+      }
+    });
+    if (navigator.serviceWorker.ready && typeof navigator.serviceWorker.ready.then === 'function') {
+      navigator.serviceWorker.ready
+        .then(function () {
+          syncSwSession();
+        })
+        .catch(function () {});
+    }
+    syncSwSession();
   }
 
   function serverFromMxid(mxid) {
@@ -473,6 +487,43 @@
     return next;
   }
 
+  function hasAuthorizationHeader(headers) {
+    if (!headers) return false;
+    try {
+      if (typeof headers.has === 'function') {
+        return !!(headers.has('Authorization') || headers.has('authorization'));
+      }
+      if (Array.isArray(headers)) {
+        for (var i = 0; i < headers.length; i += 1) {
+          var pair = headers[i];
+          if (pair && String(pair[0] || '').toLowerCase() === 'authorization') return true;
+        }
+        return false;
+      }
+      if (typeof headers === 'object') {
+        var keys = Object.keys(headers);
+        for (var j = 0; j < keys.length; j += 1) {
+          if (keys[j].toLowerCase() === 'authorization' && headers[keys[j]]) return true;
+        }
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function withBearerHeader(initHeaders, reqHeaders, token) {
+    var bearer = 'Bearer ' + token;
+    var src = initHeaders || reqHeaders;
+    if (src && typeof src.entries === 'function' && typeof window.Headers === 'function') {
+      var h = new window.Headers(src);
+      h.set('Authorization', bearer);
+      return h;
+    }
+    if (Array.isArray(src)) {
+      return src.concat([['Authorization', bearer]]);
+    }
+    return Object.assign({}, src || {}, { Authorization: bearer });
+  }
+
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function (input, init) {
@@ -485,6 +536,26 @@
               ? input.href
               : String(input || '');
       var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+
+      /* Attach `Authorization: Bearer` directly on same-homeserver Matrix v1.11 media fetches
+       * (`/_matrix/client/v1/media/{download,thumbnail}/...`). Upstream Cinny's video/audio/file
+       * players (`Dc = async u => (await fetch(u)).blob()`) neither check `res.ok` nor attach
+       * `Authorization`, wrapping a 401 JSON error into `blob:...` (`application/json`) whenever
+       * `/sw.js` drops its ephemeral session map, updates, or is bypassed on Shift+Reload. */
+      if (
+        (method === 'GET' || method === 'HEAD') &&
+        isSameHomeserverMediaUrl(url) &&
+        !hasAuthorizationHeader(init && init.headers) &&
+        !hasAuthorizationHeader(input && input.headers)
+      ) {
+        var mediaTok = storedAccessToken();
+        if (mediaTok) {
+          syncSwSession(mediaTok);
+          init = Object.assign({}, init || {}, {
+            headers: withBearerHeader(init && init.headers, input && input.headers, mediaTok),
+          });
+        }
+      }
 
       if (
         method === 'POST' &&
@@ -640,7 +711,7 @@
       var el = ev && ev.target;
       if (!el || !el.tagName) return;
       var tag = el.tagName;
-      if (tag !== 'IMG' && tag !== 'AUDIO' && tag !== 'VIDEO') return;
+      if (tag !== 'IMG' && tag !== 'AUDIO' && tag !== 'VIDEO' && tag !== 'SOURCE') return;
       if (el.dataset && el.dataset.pewterAuthRetried === '1') return;
       var src = el.currentSrc || el.getAttribute('src') || '';
       if (!isSameHomeserverMediaUrl(src)) return;
@@ -655,6 +726,11 @@
       fetchAuthenticatedBlobUrl(src, tok)
         .then(function (blobUrl) {
           el.setAttribute('src', blobUrl);
+          if (tag === 'SOURCE' && el.parentElement && typeof el.parentElement.load === 'function') {
+            el.parentElement.load();
+          } else if ((tag === 'VIDEO' || tag === 'AUDIO') && typeof el.load === 'function') {
+            el.load();
+          }
         })
         .catch(function () {
           try {
@@ -1169,94 +1245,244 @@
     drawerEl: null,
     backdropEl: null,
     lastUrl: '',
+    listSig: '',
     syncScheduled: false,
   };
+
+  /* Thread UI tokens: every colour resolves to Cinny's live `folds` theme variable
+   * (so Stannum Dark / Pewter Light / Silver / Butter all track automatically), with a
+   * light + dark literal fallback in case a Cinny bump renames the hashed `--oq6d07*` names.
+   * [alias, folds suffix, light fallback, dark fallback] */
+  var PT_TOKENS = [
+    ['bg', '0', '#EAE7DF', '#141619'], // Background.Container (sidebar)
+    ['bg-hover', '1', '#E1DDD3', '#1C1F24'],
+    ['bg-active', '2', '#D6D1C6', '#252930'],
+    ['bg-line', '3', '#C7C2B5', '#30353E'],
+    ['on-bg', '4', '#191918', '#ECEAE4'],
+    ['surface', '5', '#F5F3EE', '#1B1E23'], // Surface.Container (timeline)
+    ['surface-hover', '6', '#ECEAE3', '#242830'],
+    ['surface-active', '7', '#E2DFD6', '#2D323C'],
+    ['surface-line', '8', '#D3CFC4', '#393F4B'],
+    ['on-surface', '9', '#191918', '#ECEAE4'],
+    ['sv', 'a', '#E2DFD6', '#252930'], // SurfaceVariant.Container (composer, chips, code)
+    ['sv-hover', 'b', '#D8D4CA', '#2E333C'],
+    ['sv-active', 'c', '#CDC9BD', '#383E49'],
+    ['sv-line', 'd', '#BEB9AC', '#454C59'],
+    ['on-sv', 'e', '#191918', '#ECEAE4'],
+    ['primary', 'f', '#2E5275', '#9BB9DA'],
+    ['primary-hover', 'g', '#284867', '#8CAED4'],
+    ['on-primary', 'j', '#FFFFFF', '#152333'],
+    ['secondary', 'p', '#222426', '#E6E4DC'],
+    ['on-secondary', 't', '#F5F3EE', '#141619'],
+    ['critical', '1j', '#A12720', '#E69A94'],
+    ['focus', '1t', 'rgba(46,82,117,0.5)', 'rgba(155,185,218,0.5)'],
+    ['shadow', '1u', 'rgba(20,22,24,0.16)', 'rgba(0,0,0,0.85)'],
+    ['overlay', '1v', 'rgba(20,22,24,0.5)', 'rgba(10,12,15,0.78)'],
+  ];
+
+  function ptTokenBlock(fallbackIdx) {
+    return PT_TOKENS.map(function (t) {
+      return '--pt-' + t[0] + ':var(--oq6d07' + t[1] + ',' + t[fallbackIdx] + ');';
+    }).join('');
+  }
 
   function ensureThreadStyles() {
     if (document.getElementById('pewter-threads-style')) return;
     var st = document.createElement('style');
     st.id = 'pewter-threads-style';
-    st.textContent =
-      'body#appBody{' +
-      '--pt-bg:#EAE7DF;--pt-surface:#F5F3EE;--pt-surface2:#E6E2D8;--pt-hover:rgba(25,25,24,0.065);' +
-      '--pt-active:rgba(46,82,117,0.14);--pt-line:rgba(25,25,24,0.14);--pt-spine:rgba(25,25,24,0.22);' +
-      '--pt-text:#191918;--pt-muted:rgba(25,25,24,0.64);--pt-accent:#2E5275;--pt-on-accent:#FFFFFF;' +
-      '}' +
-      'body#appBody.dark-theme{' +
-      '--pt-bg:#141619;--pt-surface:#1B1E23;--pt-surface2:#252930;--pt-hover:rgba(236,234,228,0.07);' +
-      '--pt-active:rgba(155,185,218,0.16);--pt-line:rgba(236,234,228,0.12);--pt-spine:rgba(236,234,228,0.22);' +
-      '--pt-text:#ECEAE4;--pt-muted:rgba(236,234,228,0.62);--pt-accent:#9BB9DA;--pt-on-accent:#152333;' +
-      '}' +
-      'body#appBody.silver-theme{' +
-      '--pt-bg:#DEDEDE;--pt-surface:#EAEAEA;--pt-surface2:#D6D6D6;--pt-hover:rgba(0,0,0,0.06);' +
-      '--pt-active:rgba(18,69,168,0.13);--pt-line:rgba(0,0,0,0.13);--pt-spine:rgba(0,0,0,0.22);' +
-      '--pt-text:#0C0C0C;--pt-muted:rgba(0,0,0,0.62);--pt-accent:#1245A8;--pt-on-accent:#FFFFFF;' +
-      '}' +
-      'body#appBody.butter-theme{' +
-      '--pt-bg:#F0E7D5;--pt-surface:#F7F1E3;--pt-surface2:#E6DCC6;--pt-hover:rgba(30,24,14,0.065);' +
-      '--pt-active:rgba(125,84,22,0.14);--pt-line:rgba(30,24,14,0.14);--pt-spine:rgba(30,24,14,0.22);' +
-      '--pt-text:#1F1A12;--pt-muted:rgba(31,26,18,0.64);--pt-accent:#7D5416;--pt-on-accent:#FFFFFF;' +
-      '}' +
-      '@media (min-width: 960px){' +
-      'body.pewter-thread-drawer-open #root{width:calc(100% - 392px) !important;}' +
-      '}' +
-      '.pewter-thread-tree{margin:1px 8px 6px 20px;padding:0;user-select:none;font-family:inherit;}' +
-      '.pewter-thread-tree-head{display:flex;align-items:center;justify-content:space-between;padding:2px 6px 2px 4px;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--pt-muted);border-radius:5px;}' +
-      '.pewter-thread-toggle{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:4px;padding:1px 4px;border-radius:4px;color:var(--pt-muted);}' +
-      '.pewter-thread-toggle:hover{color:var(--pt-text);background:var(--pt-hover);}' +
-      '.pewter-thread-add{all:unset;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:4px;font-size:13px;line-height:1;color:var(--pt-muted);}' +
-      '.pewter-thread-add:hover{color:var(--pt-text);background:var(--pt-hover);}' +
-      '.pewter-thread-cards{position:relative;margin-left:6px;padding-left:10px;border-left:1.5px solid var(--pt-spine);display:flex;flex-direction:column;gap:2px;}' +
-      '.pewter-thread-card{all:unset;box-sizing:border-box;position:relative;cursor:pointer;display:flex;align-items:center;gap:6px;width:100%;min-height:27px;padding:3px 7px;border-radius:6px;font-size:12.5px;line-height:1.25;color:var(--pt-muted);transition:background 0.12s ease,color 0.12s ease;}' +
-      '.pewter-thread-card::before{content:"";position:absolute;left:-10px;top:50%;width:8px;height:1.5px;background:var(--pt-spine);}' +
-      '.pewter-thread-card:hover{background:var(--pt-hover);color:var(--pt-text);}' +
-      '.pewter-thread-card[data-active="1"]{background:var(--pt-active);color:var(--pt-text);font-weight:600;}' +
-      '.pewter-thread-card[data-unread="1"]{color:var(--pt-text);font-weight:600;}' +
-      '.pewter-thread-card-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.pewter-thread-dot{width:6px;height:6px;border-radius:999px;background:var(--pt-accent);flex:none;}' +
-      '.pewter-thread-count{font-size:11px;font-variant-numeric:tabular-nums;padding:0 5px;border-radius:999px;background:var(--pt-surface2);color:var(--pt-muted);flex:none;line-height:1.45;}' +
-      '.pewter-thread-card[data-active="1"] .pewter-thread-count{background:var(--pt-accent);color:var(--pt-on-accent);}' +
-      '.pewter-timeline-pill{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin:5px 0 2px 0;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;line-height:1.35;background:var(--pt-active);color:var(--pt-accent);border:1px solid var(--pt-line);}' +
-      '.pewter-timeline-pill:hover{filter:brightness(1.06);}' +
-      '.pewter-timeline-chip{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:4px;margin:2px 0 2px 0;padding:1px 7px;border-radius:999px;font-size:11px;line-height:1.35;background:var(--pt-surface2);color:var(--pt-muted);}' +
-      '.pewter-timeline-chip:hover{color:var(--pt-text);background:var(--pt-active);}' +
-      '.pewter-header-threads-btn{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:5px;padding:4px 9px;margin-right:4px;border-radius:7px;font-size:12px;font-weight:550;white-space:nowrap;flex-shrink:0;color:var(--pt-muted);border:1px solid var(--pt-line);background:var(--pt-surface);}' +
-      '.pewter-header-threads-btn:hover{color:var(--pt-text);background:var(--pt-hover);}' +
-      '#pewter-thread-backdrop{position:fixed;inset:0;background:rgba(10,12,15,0.45);z-index:88;display:none;}' +
-      '@media (max-width: 959px){body.pewter-thread-drawer-open #pewter-thread-backdrop{display:block;}}' +
-      '#pewter-thread-drawer{position:fixed;top:0;right:0;bottom:0;width:min(392px,100vw);z-index:89;display:none;flex-direction:column;background:var(--pt-surface);color:var(--pt-text);border-left:1px solid var(--pt-line);box-shadow:-4px 0 20px rgba(0,0,0,0.12);font:14px/1.45 inherit;}' +
-      'body.pewter-thread-drawer-open #pewter-thread-drawer{display:flex;}' +
-      '.pt-drawer-head{display:flex;align-items:center;gap:8px;min-height:54px;padding:8px 12px;border-bottom:1px solid var(--pt-line);background:var(--pt-bg);}' +
-      '.pt-drawer-titles{flex:1;min-width:0;display:flex;flex-direction:column;}' +
-      '.pt-drawer-title{font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.pt-drawer-sub{font-size:11.5px;color:var(--pt-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.pt-icon-btn{all:unset;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:28px;padding:0 6px;border-radius:6px;color:var(--pt-muted);font-size:13px;}' +
-      '.pt-icon-btn:hover{background:var(--pt-hover);color:var(--pt-text);}' +
-      '.pt-icon-btn[data-pinned="1"]{color:var(--pt-accent);background:var(--pt-active);}' +
-      '.pt-drawer-list{flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;}' +
-      '.pt-msg{display:flex;flex-direction:column;gap:3px;padding:8px 10px;border-radius:9px;background:var(--pt-bg);border:1px solid var(--pt-line);}' +
-      '.pt-msg-root{border-left:3px solid var(--pt-accent);}' +
-      '.pt-msg-meta{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12px;}' +
-      '.pt-msg-sender{font-weight:650;color:var(--pt-accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.pt-msg-time{font-size:11px;color:var(--pt-muted);font-variant-numeric:tabular-nums;flex:none;}' +
-      '.pt-msg-body{font-size:13.5px;line-height:1.48;word-break:break-word;overflow-wrap:anywhere;}' +
-      '.pt-msg-body p{margin:0 0 6px 0;}.pt-msg-body p:last-child{margin-bottom:0;}' +
-      '.pt-msg-body pre{margin:6px 0;padding:8px 10px;border-radius:6px;background:var(--pt-surface2);overflow-x:auto;font-size:12px;}' +
-      '.pt-msg-body code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12px;padding:1px 4px;border-radius:4px;background:var(--pt-surface2);}' +
-      '.pt-msg-body pre code{padding:0;background:transparent;}' +
-      '.pt-msg-body blockquote{margin:4px 0;padding:2px 8px;border-left:2.5px solid var(--pt-spine);color:var(--pt-muted);}' +
-      '.pt-msg-body a{color:var(--pt-accent);text-decoration:underline;}' +
-      '.pt-msg-body img{max-width:100%;border-radius:6px;margin-top:4px;}' +
-      '.pt-msg-body ul,.pt-msg-body ol{margin:4px 0;padding-left:20px;}' +
-      '.pt-divider{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--pt-muted);margin:2px 0;}' +
-      '.pt-divider::before,.pt-divider::after{content:"";flex:1;height:1px;background:var(--pt-line);}' +
-      '.pt-drawer-foot{padding:10px 12px;border-top:1px solid var(--pt-line);background:var(--pt-bg);display:flex;flex-direction:column;gap:6px;}' +
-      '.pt-drawer-err{font-size:12px;color:#D03B3B;}' +
-      '.pt-composer-row{display:flex;align-items:flex-end;gap:8px;}' +
-      '.pt-composer-input{flex:1;min-height:38px;max-height:150px;resize:vertical;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--pt-line);background:var(--pt-surface);color:var(--pt-text);font:13.5px/1.4 inherit;outline:none;}' +
-      '.pt-composer-input:focus{border-color:var(--pt-accent);}' +
-      '.pt-send-btn{all:unset;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;height:36px;padding:0 13px;border-radius:8px;font-size:13px;font-weight:600;background:var(--pt-accent);color:var(--pt-on-accent);flex:none;}' +
-      '.pt-send-btn:disabled{opacity:0.5;cursor:default;}';
+    // Metrics below are Cinny v4.12.8 / folds values read from the shipped stylesheet, in rem so
+    // they follow Cinny's page-zoom setting: T400 15/22, T300 14/20, T200 12/18, L400 12/16 600,
+    // H5 16/22 600, Header 600 = 3.375rem, Avatar 300 = 2.25rem, IconButton 400 = .5rem pad + 1.5rem
+    // icon, Badge 400 = 1rem, NavItem = 2.25rem, radii R300 .25rem / R400 .5rem.
+    var BTN =
+      '.pewter-thread-toggle,.pewter-thread-add,.pewter-thread-card,.pewter-timeline-pill,' +
+      '.pewter-timeline-chip,.pewter-header-threads-btn,.pt-icon-btn,.pt-send-btn,.pt-trow,.pt-text-btn';
+    st.textContent = [
+      'body#appBody{' + ptTokenBlock(2) + '--pt-link:var(--tc-link,#244F7A);}',
+      'body#appBody.dark-theme,body#appBody.butter-theme{' + ptTokenBlock(3) + '--pt-link:var(--tc-link,#A3C2E3);}',
+      '@media (min-width:960px){body.pewter-thread-drawer-open #root{width:calc(100% - 392px) !important;}}',
+
+      /* --- shared primitives ------------------------------------------------ */
+      BTN +
+        '{-webkit-appearance:none;appearance:none;box-sizing:border-box;margin:0;padding:0;border:0;' +
+        'background:transparent;color:inherit;font:inherit;letter-spacing:inherit;text-align:left;' +
+        'cursor:pointer;-webkit-tap-highlight-color:transparent;}',
+      BTN.split(',').join(':focus-visible,') +
+        ':focus-visible{outline:.1875rem solid var(--pt-focus);outline-offset:-.1875rem;}',
+      '.pt-ico{display:block;flex:none;width:1.5rem;height:1.5rem;}',
+      '.pt-ico-50{width:1rem;height:1rem;}',
+      '.pt-ico-100{width:1.125rem;height:1.125rem;}',
+      '.pt-ico-200{width:1.25rem;height:1.25rem;}',
+      '.pt-badge{position:absolute;left:.1875rem;top:.1875rem;display:inline-flex;align-items:center;' +
+        'justify-content:center;box-sizing:border-box;height:1rem;min-width:1rem;padding:0 .25rem;' +
+        'border-radius:9999px;background:var(--pt-secondary);color:var(--pt-on-secondary);' +
+        'font-size:.75rem;line-height:1rem;font-weight:600;pointer-events:none;}',
+      '.pt-avatar{position:relative;display:inline-flex;align-items:center;justify-content:center;' +
+        'flex:none;width:2.25rem;height:2.25rem;border-radius:.5rem;overflow:hidden;' +
+        'color:var(--pt-surface);user-select:none;}',
+      '.pt-avatar[data-loaded="1"]{background-color:transparent !important;}',
+      '.pt-avatar[data-loaded="1"] .pt-ico{visibility:hidden;}',
+      '.pt-avatar-img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;border-radius:inherit;}',
+
+      /* --- sidebar thread tree (Background container, NavItem idiom) -------- */
+      '.pewter-thread-tree{margin:.125rem 0 .375rem;padding:0;user-select:none;color:var(--pt-on-bg);}',
+      '.pewter-thread-tree-head{display:flex;align-items:center;gap:.25rem;height:1.5rem;padding-right:.25rem;}',
+      '.pewter-thread-toggle{flex:1;min-width:0;display:flex;align-items:center;gap:.75rem;height:1.5rem;' +
+        'padding:0 .5rem 0 .75rem;border-radius:.5rem;font-size:.75rem;line-height:1rem;font-weight:500;}',
+      '.pewter-thread-toggle>*{opacity:.75;}',
+      '.pewter-thread-toggle:hover>*,.pewter-thread-toggle:focus-visible>*{opacity:1;}',
+      '.pewter-thread-toggle-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pewter-thread-add{flex:none;display:inline-flex;align-items:center;justify-content:center;' +
+        'width:1.5rem;height:1.5rem;border-radius:.25rem;}',
+      '.pewter-thread-add .pt-ico{opacity:.75;}',
+      '.pewter-thread-add:hover,.pewter-thread-add:focus-visible{background:var(--pt-bg-hover);}',
+      '.pewter-thread-add:hover .pt-ico,.pewter-thread-add:focus-visible .pt-ico{opacity:1;}',
+      '.pewter-thread-add:active{background:var(--pt-bg-active);}',
+      // Rows start 1.75rem in, text lands at 2.5rem = exactly under the room name; the single
+      // guide line sits at 1.25rem = the centre of the room's `#` icon and of the chevron above.
+      '.pewter-thread-cards{position:relative;display:flex;flex-direction:column;padding-left:1.75rem;}',
+      '.pewter-thread-cards::before{content:"";position:absolute;left:calc(1.25rem - .5px);top:.125rem;' +
+        'bottom:.375rem;width:1px;background:var(--pt-bg-line);}',
+      '.pewter-thread-card{display:flex;align-items:center;gap:.5rem;width:100%;min-height:2rem;' +
+        'padding:0 .75rem;border-radius:.5rem;font-size:.875rem;line-height:1.25rem;font-weight:500;}',
+      '.pewter-thread-card:hover,.pewter-thread-card:focus-visible{background:var(--pt-bg-hover);}',
+      '.pewter-thread-card:active,.pewter-thread-card[data-active="1"]{background:var(--pt-bg-active);}',
+      '.pewter-thread-card-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.75;}',
+      '.pewter-thread-card:hover .pewter-thread-card-title,' +
+        '.pewter-thread-card[data-active="1"] .pewter-thread-card-title,' +
+        '.pewter-thread-card[data-unread="1"] .pewter-thread-card-title{opacity:1;}',
+      '.pewter-thread-card[data-unread="1"]{font-weight:600;}',
+      '.pewter-thread-dot{flex:none;width:.5rem;height:.5rem;border-radius:9999px;background:var(--pt-secondary);}',
+      '.pewter-thread-count{flex:none;min-width:1rem;text-align:center;font-size:.75rem;line-height:1rem;' +
+        'font-weight:500;font-variant-numeric:tabular-nums;opacity:.65;}',
+
+      /* --- room header button (folds IconButton 400, fill None + pin-style badge) */
+      '.pewter-header-threads-btn{position:relative;display:inline-flex;align-items:center;' +
+        'justify-content:center;flex:none;padding:.5rem;border-radius:.5rem;line-height:1;}',
+      '.pewter-header-threads-btn:hover,.pewter-header-threads-btn:focus-visible{background:var(--pt-surface-hover);}',
+      '.pewter-header-threads-btn:active,.pewter-header-threads-btn[aria-pressed="true"]{background:var(--pt-surface-active);}',
+
+      /* --- timeline: thread summary under roots, hooked Cinny indicator ------ */
+      '.pewter-timeline-pill{display:inline-flex;align-items:center;align-self:flex-start;gap:.375rem;' +
+        'max-width:100%;height:1.625rem;margin:.25rem 0 0;padding:0 .5rem 0 .375rem;border-radius:.25rem;' +
+        'background:var(--pt-sv);color:var(--pt-on-sv);box-shadow:inset 0 0 0 1px var(--pt-sv-line);' +
+        'font-size:.75rem;line-height:1rem;white-space:nowrap;}',
+      '.pewter-timeline-pill:hover,.pewter-timeline-pill:focus-visible{background:var(--pt-sv-hover);}',
+      '.pewter-timeline-pill:active{background:var(--pt-sv-active);}',
+      '.pewter-timeline-pill .pt-ico,.pewter-tl-count{color:var(--pt-primary);}',
+      '.pewter-tl-count{font-weight:600;}',
+      '.pewter-tl-meta{min-width:0;overflow:hidden;text-overflow:ellipsis;opacity:.75;}',
+      '.pewter-timeline-chip{display:inline-flex;align-items:center;align-self:flex-start;gap:.25rem;' +
+        'max-width:100%;margin:.125rem 0 0;font-size:.75rem;line-height:1rem;font-weight:600;opacity:.75;}',
+      '.pewter-timeline-chip:hover,.pewter-timeline-chip:focus-visible{opacity:1;color:var(--pt-primary);}',
+      '.pewter-timeline-chip>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pewter-tl-outdent{margin-left:3rem;}',
+      'button[data-pewter-thread-hook]{border-radius:.25rem;}',
+      'button[data-pewter-thread-hook]:hover,button[data-pewter-thread-hook]:focus-visible{color:var(--pt-primary);}',
+
+      /* --- drawer shell (a second timeline: Surface end to end) -------------- */
+      '#pewter-thread-backdrop{position:fixed;top:0;right:0;bottom:0;left:0;background:var(--pt-overlay);z-index:88;display:none;}',
+      '@media (max-width:959px){body.pewter-thread-drawer-open #pewter-thread-backdrop{display:block;}}',
+      '#pewter-thread-drawer{position:fixed;top:0;right:0;bottom:0;width:min(392px,100vw);z-index:89;' +
+        'display:none;flex-direction:column;box-sizing:border-box;background:var(--pt-surface);' +
+        'color:var(--pt-on-surface);border-left:1px solid var(--pt-bg-line);' +
+        'font-size:.9375rem;line-height:1.375rem;font-weight:400;}',
+      '@media (max-width:959px){#pewter-thread-drawer{box-shadow:0 4px 26px -6px var(--pt-shadow);}}',
+      'body.pewter-thread-drawer-open #pewter-thread-drawer{display:flex;}',
+      '.pt-drawer-head{flex:none;display:flex;align-items:center;gap:.5rem;box-sizing:border-box;' +
+        'height:3.375rem;padding:0 .5rem 0 1rem;border-bottom:1px solid var(--pt-surface-line);}',
+      '#pewter-thread-drawer[data-pt-mode="thread"] .pt-drawer-head,' +
+        '#pewter-thread-drawer[data-pt-mode="create"] .pt-drawer-head{padding-left:.5rem;}',
+      '.pt-drawer-titles{flex:1;min-width:0;display:flex;flex-direction:column;}',
+      '.pt-drawer-title{font-size:1rem;line-height:1.375rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-drawer-sub{font-size:.75rem;line-height:1.125rem;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-drawer-sub:empty{display:none;}',
+      '.pt-drawer-actions{flex:none;display:flex;align-items:center;}',
+      '.pt-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;padding:.5rem;border-radius:.5rem;line-height:1;}',
+      '.pt-icon-btn:hover,.pt-icon-btn:focus-visible{background:var(--pt-surface-hover);}',
+      '.pt-icon-btn:active,.pt-icon-btn[aria-pressed="true"]{background:var(--pt-surface-active);}',
+      '#pewter-thread-drawer[data-pt-mode="list"] [data-pt-back],' +
+        '#pewter-thread-drawer[data-pt-mode="list"] [data-pt-pin],' +
+        '#pewter-thread-drawer[data-pt-mode="list"] .pt-drawer-foot,' +
+        '#pewter-thread-drawer[data-pt-mode="thread"] [data-pt-new],' +
+        '#pewter-thread-drawer[data-pt-mode="create"] [data-pt-new],' +
+        '#pewter-thread-drawer[data-pt-mode="create"] [data-pt-pin]{display:none;}',
+      '.pt-drawer-list{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;padding:0 0 1rem;' +
+        'scrollbar-width:thin;scrollbar-color:var(--pt-surface-line) transparent;}',
+      '.pt-note{padding:1rem 1rem 0;font-size:.875rem;line-height:1.25rem;opacity:.75;}',
+
+      /* --- drawer messages (Cinny Modern layout: flat rows, no cards) -------- */
+      '.pt-msg{display:flex;gap:.75rem;margin-top:1rem;padding:.25rem .5rem .25rem 1rem;}',
+      '.pt-msg[data-collapsed="1"]{margin-top:0;}',
+      '.pt-msg-gutter{flex:none;width:2.25rem;padding-top:.25rem;}',
+      '.pt-msg-main{flex:1;min-width:0;display:flex;flex-direction:column;}',
+      '.pt-msg-meta{display:flex;align-items:baseline;justify-content:space-between;gap:.75rem;}',
+      '.pt-msg-sender{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550;}',
+      '.pt-msg-time{flex:none;font-size:.75rem;line-height:1.125rem;opacity:.75;}',
+      '.pt-msg-body{word-break:break-word;overflow-wrap:anywhere;}',
+      '.pt-msg-body p{margin:.5rem 0;}',
+      '.pt-msg-body h1,.pt-msg-body h2,.pt-msg-body h3,.pt-msg-body h4,.pt-msg-body h5,.pt-msg-body h6' +
+        '{margin:1rem 0 0;font-size:1rem;line-height:1.375rem;font-weight:600;}',
+      '.pt-msg-body h1{font-size:1.25rem;line-height:1.625rem;}',
+      '.pt-msg-body h2{font-size:1.125rem;line-height:1.5rem;}',
+      '.pt-msg-body>div>:first-child{margin-top:0;}',
+      '.pt-msg-body>div>:last-child{margin-bottom:0;}',
+      '.pt-msg-body b,.pt-msg-body strong{font-weight:500;}',
+      '.pt-msg-body code,.pt-msg-body pre{font-family:monospace;color:var(--pt-on-sv);background:var(--pt-sv);' +
+        'border:1px solid var(--pt-sv-line);border-radius:.25rem;}',
+      '.pt-msg-body code{padding:0 .25rem;}',
+      '.pt-msg-body pre{margin:.5rem 0;padding:.5rem .75rem;overflow-x:auto;white-space:pre;' +
+        'scrollbar-width:thin;scrollbar-color:var(--pt-sv-line) transparent;}',
+      '.pt-msg-body pre code{padding:0;border:0;background:transparent;}',
+      '.pt-msg-body blockquote{margin:.5rem 0;padding-left:.5rem;border-left:4px solid var(--pt-sv-line);font-style:italic;}',
+      '.pt-msg-body a{color:var(--pt-link);}',
+      '.pt-msg-body ul,.pt-msg-body ol{margin:.5rem 0;padding:0 .25rem 0 1.5rem;}',
+      '.pt-msg-body img,.pt-msg-body video{display:block;max-width:100%;margin-top:.25rem;border-radius:.25rem;}',
+      '.pt-msg-body audio{display:block;width:100%;margin-top:.25rem;}',
+      '.pt-msg-body hr{margin:.5rem 0;border:0;border-top:1px solid var(--pt-surface-line);}',
+      '.pt-msg-body table{border-collapse:collapse;}',
+      '.pt-msg-body th,.pt-msg-body td{padding:.25rem .5rem;border:1px solid var(--pt-surface-line);}',
+      // Twin of Cinny's day divider: rule, L400 label in Secondary, rule.
+      '.pt-divider{display:flex;align-items:center;gap:.75rem;margin-top:1rem;padding:.25rem .5rem .25rem 1rem;' +
+        'font-size:.75rem;line-height:1.25rem;font-weight:600;color:var(--pt-secondary);}',
+      '.pt-divider::before,.pt-divider::after{content:"";flex:1;border-bottom:1px solid var(--pt-surface-line);}',
+
+      /* --- drawer thread list + empty states -------------------------------- */
+      '.pt-trow{display:flex;align-items:center;gap:.75rem;width:calc(100% - 1rem);margin:0 .5rem;' +
+        'padding:.5rem;border-radius:.5rem;}',
+      '.pt-trow:first-child{margin-top:.5rem;}',
+      '.pt-trow:hover,.pt-trow:focus-visible{background:var(--pt-surface-hover);}',
+      '.pt-trow:active{background:var(--pt-surface-active);}',
+      '.pt-trow-main{flex:1;min-width:0;display:flex;flex-direction:column;}',
+      '.pt-trow-title{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-trow[data-unread="1"] .pt-trow-title{font-weight:600;}',
+      '.pt-trow-meta{font-size:.75rem;line-height:1.125rem;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-empty{display:flex;flex-direction:column;gap:.5rem;margin:1rem;padding:1rem;border-radius:.5rem;' +
+        'background:var(--pt-sv);color:var(--pt-on-sv);font-size:.875rem;line-height:1.25rem;}',
+      '.pt-empty-title{font-size:.9375rem;line-height:1.375rem;font-weight:600;}',
+      '.pt-text-btn{align-self:flex-start;display:inline-flex;align-items:center;height:2rem;margin-top:.25rem;' +
+        'padding:0 .75rem;border-radius:.5rem;background:var(--pt-primary);color:var(--pt-on-primary);' +
+        'font-size:.875rem;line-height:1.125rem;font-weight:500;}',
+      '.pt-text-btn:hover,.pt-text-btn:focus-visible{background:var(--pt-primary-hover);}',
+
+      /* --- drawer composer (Cinny RoomInput: 3rem bar + 1.75rem status row) -- */
+      '.pt-drawer-foot{flex:none;padding:0 1rem;}',
+      '.pt-drawer-err{padding:.25rem 0;font-size:.75rem;line-height:1.125rem;color:var(--pt-critical);}',
+      '.pt-composer-row{display:flex;align-items:flex-end;min-height:3rem;border-radius:.5rem;' +
+        'background:var(--pt-sv);color:var(--pt-on-sv);box-shadow:inset 0 0 0 1px var(--pt-sv-line);}',
+      '.pt-composer-input{flex:1;min-width:0;display:block;box-sizing:border-box;height:3rem;min-height:3rem;' +
+        'max-height:12.625rem;margin:0;padding:.8125rem .25rem .8125rem 1rem;border:0;outline:none;resize:none;' +
+        'background:transparent;color:inherit;font:inherit;letter-spacing:inherit;overflow-y:auto;' +
+        'scrollbar-width:thin;scrollbar-color:var(--pt-sv-line) transparent;}',
+      '.pt-composer-input::placeholder{color:inherit;opacity:.5;}',
+      '.pt-composer-after{flex:none;display:flex;align-items:center;padding:.5rem;}',
+      '.pt-send-btn{display:inline-flex;align-items:center;justify-content:center;padding:.25rem;border-radius:.25rem;line-height:1;}',
+      '.pt-send-btn:hover,.pt-send-btn:focus-visible{background:var(--pt-sv-hover);}',
+      '.pt-send-btn:active{background:var(--pt-sv-active);}',
+      '.pt-send-btn:disabled{opacity:.38;cursor:default;background:transparent;}',
+      '.pt-composer-hint{display:flex;align-items:center;justify-content:flex-end;height:1.75rem;' +
+        'font-size:.75rem;line-height:1.125rem;opacity:.65;white-space:nowrap;overflow:hidden;}',
+    ].join('');
     (document.head || document.documentElement).appendChild(st);
   }
 
@@ -1300,7 +1526,13 @@
     roomIdToMeta.set(roomId, cur);
   }
 
-  function rememberMember(roomId, userId, displayName) {
+  var roomMemberAvatars = new Map(); // roomId -> Map<userId, mxc://…>
+  var roomMembersLoaded = new Set(); // rooms whose /joined_members has been fetched once
+  var avatarBlobByUrl = new Map(); // thumbnail http url -> blob: url (sync hit = no flicker on re-render)
+  var userNameColorCache = new Map(); // body.className|roomId|userId -> css colour sampled from Cinny
+
+  // avatarUrl: undefined = unknown (leave as is), 'mxc://…' = set, anything else = clear.
+  function rememberMember(roomId, userId, displayName, avatarUrl) {
     if (!roomId || !userId) return;
     var m = roomMembersCache.get(roomId);
     if (!m) {
@@ -1312,12 +1544,26 @@
     } else if (!m.has(userId)) {
       m.set(userId, userId.split(':')[0].replace(/^@/, ''));
     }
+    if (avatarUrl !== undefined) {
+      var a = roomMemberAvatars.get(roomId);
+      if (!a) {
+        a = new Map();
+        roomMemberAvatars.set(roomId, a);
+      }
+      if (typeof avatarUrl === 'string' && avatarUrl.indexOf('mxc://') === 0) {
+        a.set(userId, avatarUrl);
+      } else {
+        a.delete(userId);
+      }
+    }
   }
 
   function ensureRoomMembers(roomId) {
     if (!roomId) return Promise.resolve(new Map());
-    var existing = roomMembersCache.get(roomId);
-    if (existing && existing.size > 1) return Promise.resolve(existing);
+    // /sync only delivers lazy-loaded members, so fetch the full list (names + avatars) once.
+    if (roomMembersLoaded.has(roomId)) {
+      return Promise.resolve(roomMembersCache.get(roomId) || new Map());
+    }
     if (roomMembersInflight.has(roomId)) return roomMembersInflight.get(roomId);
     var p = mxFetchJson(
       '/_matrix/client/v3/rooms/' + encodeURIComponent(roomId) + '/joined_members'
@@ -1328,8 +1574,9 @@
         for (var i = 0; i < keys.length; i += 1) {
           var uid = keys[i];
           var info = joined[uid] || {};
-          rememberMember(roomId, uid, info.display_name || '');
+          rememberMember(roomId, uid, info.display_name || '', info.avatar_url || null);
         }
+        roomMembersLoaded.add(roomId);
         roomMembersInflight.delete(roomId);
         return roomMembersCache.get(roomId) || new Map();
       })
@@ -1346,6 +1593,179 @@
     var m = roomMembersCache.get(roomId);
     if (m && m.has(sender)) return m.get(sender);
     return sender.split(':')[0].replace(/^@/, '');
+  }
+
+  function memberAvatarMxc(roomId, userId) {
+    var a = roomMemberAvatars.get(roomId);
+    return (a && a.get(userId)) || null;
+  }
+
+  // Cinny's colorMXID(): the avatar-fallback colour, and the name colour only when the
+  // "legacy username colour" setting is on (otherwise names take their power-level tag colour).
+  function mxUserColorVar(uid) {
+    var s = String(uid || '');
+    var h = 0;
+    for (var i = 0; i < s.length; i += 1) {
+      h = (h << 5) - h + s.charCodeAt(i);
+      h |= 0;
+    }
+    return 'var(--mx-uc-' + ((Math.abs(h) % 8) + 1) + ')';
+  }
+
+  // Cinny persists its settings atom as JSON under localStorage "settings".
+  function cinnySettings() {
+    try {
+      var raw = window.localStorage.getItem('settings');
+      var parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  function isViewingRoom(roomId) {
+    var curKey = currentActiveRoomKey();
+    if (!curKey || !roomId) return false;
+    var meta = roomIdToMeta.get(roomId);
+    return curKey === roomId || !!(meta && meta.alias && curKey === meta.alias);
+  }
+
+  // Cinny renders each timeline name as <button data-user-id style="color:…">; copying that inline
+  // colour reproduces whichever scheme is active (power-tag, legacy hash, DM) with no guessing.
+  function sampleTimelineNameColors(roomId) {
+    var out = new Map();
+    if (!isViewingRoom(roomId)) return out;
+    var nodes;
+    try {
+      nodes = document.querySelectorAll('button[data-user-id]');
+    } catch (_e) {
+      return out;
+    }
+    for (var i = 0; i < nodes.length; i += 1) {
+      var el = nodes[i];
+      var uid = el.getAttribute('data-user-id');
+      if (!uid || out.has(uid) || !el.style || !el.style.color) continue;
+      if (el.closest && el.closest('[data-pewter-ui]')) continue;
+      out.set(uid, el.style.color);
+    }
+    return out;
+  }
+
+  function resolveUserNameColor(roomId, userId, sampled, legacy) {
+    if (!userId) return '';
+    if (legacy) return mxUserColorVar(userId);
+    var key = (document.body.className || '') + '|' + roomId + '|' + userId;
+    var hit = sampled && sampled.get(userId);
+    if (hit) {
+      userNameColorCache.set(key, hit);
+      return hit;
+    }
+    return userNameColorCache.get(key) || '';
+  }
+
+  function mxcToThumbUrl(mxcUrl, px) {
+    if (!mxcUrl || typeof mxcUrl !== 'string' || mxcUrl.indexOf('mxc://') !== 0) return null;
+    var rest = mxcUrl.slice(6);
+    var slash = rest.indexOf('/');
+    if (slash <= 0) return null;
+    var size = Number(px) || 96;
+    return (
+      storedBaseUrl().replace(/\/+$/, '') +
+      '/_matrix/client/v1/media/thumbnail/' +
+      encodeURIComponent(rest.slice(0, slash)) +
+      '/' +
+      encodeURIComponent(rest.slice(slash + 1)) +
+      '?width=' + size + '&height=' + size + '&method=crop'
+    );
+  }
+
+  // Cinny's UserAvatar: rounded 36px tile; fallback = filled user glyph on colorMXID(userId).
+  // The image is fetched with the Bearer token (works with or without the service worker).
+  function buildUserAvatarDom(roomId, userId) {
+    var box = document.createElement('span');
+    box.className = 'pt-avatar';
+    box.setAttribute('aria-hidden', 'true');
+    box.style.backgroundColor = mxUserColorVar(userId);
+    box.innerHTML = ptIcon(ICON_USER_FILLED, 'pt-ico-200');
+    var httpUrl = mxcToThumbUrl(memberAvatarMxc(roomId, userId), 96);
+    var tok = storedAccessToken();
+    if (!httpUrl || !tok) return box;
+
+    var img = document.createElement('img');
+    img.className = 'pt-avatar-img';
+    img.setAttribute('alt', '');
+    img.setAttribute('draggable', 'false');
+    img.addEventListener('load', function () {
+      box.setAttribute('data-loaded', '1');
+    });
+    img.addEventListener('error', function () {
+      avatarBlobByUrl.delete(httpUrl); // stale (revoked) blob or failed fetch: keep the fallback tile
+      box.removeAttribute('data-loaded');
+      if (img.parentNode) img.parentNode.removeChild(img);
+    });
+    var known = avatarBlobByUrl.get(httpUrl);
+    if (known) {
+      img.setAttribute('src', known);
+    } else {
+      fetchAuthenticatedBlobUrl(httpUrl, tok)
+        .then(function (blobUrl) {
+          avatarBlobByUrl.set(httpUrl, blobUrl);
+          img.setAttribute('src', blobUrl);
+        })
+        .catch(function () {});
+    }
+    box.appendChild(img);
+    return box;
+  }
+
+  var PT_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'];
+  var PT_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+  function pad2(n) {
+    return (n < 10 ? '0' : '') + n;
+  }
+
+  // The dayjs tokens Cinny's "date format" setting offers (default "D MMM YYYY").
+  function formatCinnyDate(d, fmt) {
+    return String(fmt || 'D MMM YYYY').replace(
+      /\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd/g,
+      function (tok, literal) {
+        if (tok.charAt(0) === '[') return literal;
+        switch (tok) {
+          case 'YYYY': return String(d.getFullYear());
+          case 'YY': return String(d.getFullYear()).slice(-2);
+          case 'MMMM': return PT_MONTHS[d.getMonth()];
+          case 'MMM': return PT_MONTHS[d.getMonth()].slice(0, 3);
+          case 'MM': return pad2(d.getMonth() + 1);
+          case 'M': return String(d.getMonth() + 1);
+          case 'DD': return pad2(d.getDate());
+          case 'D': return String(d.getDate());
+          case 'dddd': return PT_WEEKDAYS[d.getDay()];
+          default: return PT_WEEKDAYS[d.getDay()].slice(0, 3);
+        }
+      }
+    );
+  }
+
+  // Same output as Cinny's <Time>: local "01:33 PM" (or "13:33" with the 24-hour setting) today,
+  // "Yesterday 01:33 PM", otherwise "<date format setting> 01:33 PM".
+  function formatLocalTime(ts, settings) {
+    if (!ts) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    var s = settings || cinnySettings();
+    var h = d.getHours();
+    var time = s.hour24Clock
+      ? pad2(h) + ':' + pad2(d.getMinutes())
+      : pad2(h % 12 === 0 ? 12 : h % 12) + ':' + pad2(d.getMinutes()) + (h < 12 ? ' AM' : ' PM');
+    var now = new Date();
+    var dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    if (dayStart === new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) return time;
+    if (dayStart === new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime()) {
+      return 'Yesterday ' + time;
+    }
+    return formatCinnyDate(d, s.dateFormatString) + ' ' + time;
   }
 
   function parseSidebarRoomKey(href) {
@@ -1669,7 +2089,7 @@
           ev.content &&
           ev.content.membership === 'join'
         ) {
-          rememberMember(rid, ev.state_key, ev.content.displayname || '');
+          rememberMember(rid, ev.state_key, ev.content.displayname || '', ev.content.avatar_url || null);
         } else if (ev.type === 'm.room.pinned_events') {
           roomDirty = true;
         } else if (ev.type === 'm.room.message' && ev.content) {
@@ -1709,23 +2129,6 @@
     if (meta && meta.name) return '#' + meta.name.replace(/^#/, '');
     if (meta && meta.alias) return meta.alias.split(':')[0];
     return roomId;
-  }
-
-  function formatUtcTime(ts) {
-    if (!ts) return '';
-    var d = new Date(Number(ts));
-    if (isNaN(d.getTime())) return '';
-    var now = new Date();
-    var hh = String(d.getUTCHours()).padStart(2, '0');
-    var mm = String(d.getUTCMinutes()).padStart(2, '0');
-    var sameDay =
-      d.getUTCFullYear() === now.getUTCFullYear() &&
-      d.getUTCMonth() === now.getUTCMonth() &&
-      d.getUTCDate() === now.getUTCDate();
-    if (sameDay) return hh + ':' + mm + ' UTC';
-    var mo = String(d.getUTCMonth() + 1).padStart(2, '0');
-    var da = String(d.getUTCDate()).padStart(2, '0');
-    return mo + '-' + da + ' ' + hh + ':' + mm + ' UTC';
   }
 
   function mxcToHttpUrl(mxcUrl) {
@@ -1905,14 +2308,35 @@
   function buildMessageBodyDom(ev) {
     var c = (ev && ev.content) || {};
     var eff = (c['m.new_content'] && typeof c['m.new_content'] === 'object') ? c['m.new_content'] : c;
-    if (eff.msgtype === 'm.image' && eff.url) {
+    if (
+      (eff.msgtype === 'm.image' || eff.msgtype === 'm.video' || eff.msgtype === 'm.audio') &&
+      eff.url
+    ) {
       var wrap = document.createElement('div');
-      var imgUrl = eff.url.indexOf('mxc://') === 0 ? mxcToHttpUrl(eff.url) : eff.url;
-      if (imgUrl) {
-        var img = document.createElement('img');
-        img.setAttribute('src', imgUrl);
-        img.setAttribute('alt', eff.body || 'image');
-        wrap.appendChild(img);
+      var mediaUrl = eff.url.indexOf('mxc://') === 0 ? mxcToHttpUrl(eff.url) : eff.url;
+      if (mediaUrl) {
+        var mediaTag =
+          eff.msgtype === 'm.video' ? 'video' : eff.msgtype === 'm.audio' ? 'audio' : 'img';
+        var mediaEl = document.createElement(mediaTag);
+        if (mediaTag === 'img') {
+          mediaEl.setAttribute('alt', eff.body || 'image');
+        } else {
+          mediaEl.setAttribute('controls', 'controls');
+          mediaEl.setAttribute('preload', 'metadata');
+        }
+        var tok = storedAccessToken();
+        if (tok && isSameHomeserverMediaUrl(mediaUrl)) {
+          fetchAuthenticatedBlobUrl(mediaUrl, tok)
+            .then(function (blobUrl) {
+              mediaEl.setAttribute('src', blobUrl);
+            })
+            .catch(function () {
+              mediaEl.setAttribute('src', mediaUrl);
+            });
+        } else {
+          mediaEl.setAttribute('src', mediaUrl);
+        }
+        wrap.appendChild(mediaEl);
       }
       return wrap;
     }
@@ -1958,16 +2382,58 @@
     return page(null);
   }
 
-  var THREAD_ICON_SVG =
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;">' +
-    '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' +
-    '<path d="M8 9h8M8 13h5"/>' +
-    '</svg>';
-  var PIN_ICON_SVG =
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;">' +
-    '<line x1="12" y1="17" x2="12" y2="22"/>' +
-    '<path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>' +
-    '</svg>';
+  /* Glyphs are the `folds` icon set Cinny itself ships (24px grid, filled paths), so the
+   * thread UI uses the very same Thread / Pin / Send / Cross shapes as the rest of the client. */
+  var ICON_THREAD_FRAME =
+    '<path fill-rule="evenodd" clip-rule="evenodd" d="M16 20H8C5.23858 20 3 17.7614 3 15V7C3 4.23858 5.23858 2 8 2H16C18.7614 2 21 4.23858 21 7V22L16 20ZM19.5 19.7845L16.2889 18.5H8C6.067 18.5 4.5 16.933 4.5 15V7C4.5 5.067 6.067 3.5 8 3.5H16C17.933 3.5 19.5 5.067 19.5 7V19.7845Z" fill="currentColor"/>';
+  var ICON_THREAD =
+    ICON_THREAD_FRAME +
+    '<rect x="8" y="8" width="8" height="2" fill="currentColor"/><rect x="8" y="12" width="8" height="2" fill="currentColor"/>';
+  var ICON_THREAD_FILLED =
+    '<path fill-rule="evenodd" clip-rule="evenodd" d="M16 2C18.7614 2 21 4.23858 21 7V22L16 20H8C5.23858 20 3 17.7614 3 15V7C3 4.23858 5.23858 2 8 2H16ZM8 12V14H16V12H8ZM8 10H16V8H8V10Z" fill="currentColor"/>';
+  var ICON_THREAD_PLUS =
+    ICON_THREAD_FRAME +
+    '<rect x="11" y="7" width="2" height="8" fill="currentColor"/><rect x="8" y="10" width="8" height="2" fill="currentColor"/>';
+  var ICON_PIN =
+    '<path fill-rule="evenodd" clip-rule="evenodd" d="M12.9686 15.6758L14.2607 11.1536L17.7175 7.69678L16.3033 6.28257L12.8465 9.73939L8.32428 11.0315L12.9686 15.6758ZM20.8995 8.75744L19.8389 9.8181L18.7782 8.75744L15.5962 11.9394L14.182 16.8892L14.8891 17.5963L13.8284 18.6569L10.1161 14.9446L4.45928 20.6015L3.39862 19.5408L9.05547 13.884L5.34316 10.1717L6.40382 9.11099L7.11093 9.8181L12.0607 8.40389L15.2427 5.22191L14.182 4.16125L15.2427 3.10059L20.8995 8.75744Z" fill="currentColor"/>';
+  var ICON_PIN_FILLED =
+    '<path d="M9.05547 13.884L5.34316 10.1717L6.40382 9.11099L7.11093 9.8181L12.0607 8.40389L15.2427 5.22191L14.182 4.16125L15.2427 3.10059L20.8995 8.75744L19.8389 9.8181L18.7782 8.75744L15.5962 11.9394L14.182 16.8892L14.8891 17.5963L13.8284 18.6569L10.1161 14.9446L4.45928 20.6015L3.39862 19.5408L9.05547 13.884Z" fill="currentColor"/>';
+  var ICON_SEND =
+    '<path fill-rule="evenodd" clip-rule="evenodd" d="M23 12L3 2V22L23 12ZM19.6459 12L4.5 4.42705V19.5729L19.6459 12Z" fill="currentColor"/>' +
+    '<rect x="3" y="11" width="8" height="2" fill="currentColor"/>';
+  var ICON_CROSS =
+    '<path d="M7.58056 6.51993L6.5199 7.58059L10.9393 12L6.5199 16.4194L7.58056 17.4801L12 13.0607L16.4194 17.4801L17.4801 16.4194L13.0606 12L17.4801 7.58059L16.4194 6.51993L12 10.9393L7.58056 6.51993Z" fill="currentColor"/>';
+  var ICON_PLUS = '<path d="M13 5H11V11H5V13H11V19H13V13H19V11H13V5Z" fill="currentColor"/>';
+  var ICON_ARROW_LEFT =
+    '<path d="M5.8787 11.244L21.0027 11.244L21.0027 12.744L5.864 12.744L11.0027 17.8827L9.94203 18.9434L3.00003 12.0014L9.94203 5.05943L11.0027 6.12009L5.8787 11.244Z" fill="currentColor"/>';
+  var ICON_CHEVRON_BOTTOM =
+    '<path d="M12 17.1421L19.0711 10.0711L18.0104 9.01041L12 15.0208L5.98959 9.01041L4.92893 10.0711L12 17.1421Z" fill="currentColor"/>';
+  var ICON_CHEVRON_RIGHT =
+    '<path d="M16.1421 12L9.07107 4.92893L8.01041 5.98959L14.0208 12L8.01041 18.0104L9.07107 19.0711L16.1421 12Z" fill="currentColor"/>';
+  var ICON_USER_FILLED =
+    '<circle cx="12" cy="7" r="4" fill="currentColor"/>' +
+    '<path d="M4 18C4 15.2386 6.23858 13 9 13H15C17.7614 13 20 15.2386 20 18V21H4V18Z" fill="currentColor"/>';
+
+  // sizeClass: '' = 1.5rem (folds 400), 'pt-ico-200' = 1.25rem, 'pt-ico-100' = 1.125rem, 'pt-ico-50' = 1rem
+  function ptIcon(paths, sizeClass) {
+    return (
+      '<svg class="pt-ico' +
+      (sizeClass ? ' ' + sizeClass : '') +
+      '" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">' +
+      paths +
+      '</svg>'
+    );
+  }
+
+  var THREAD_ICON_SVG = ptIcon(ICON_THREAD, 'pt-ico-50');
+  var PIN_ICON_SVG = ptIcon(ICON_PIN, '');
+
+  function autosizeThreadComposer(inputEl) {
+    if (!inputEl || !inputEl.style) return;
+    inputEl.style.height = 'auto';
+    var next = inputEl.scrollHeight;
+    if (next > 0) inputEl.style.height = next + 'px'; // min/max come from CSS (3rem … 8 lines)
+  }
 
   function ensureThreadDrawerDom() {
     ensureThreadStyles();
@@ -1984,32 +2450,51 @@
     var drawer = document.createElement('aside');
     drawer.id = 'pewter-thread-drawer';
     drawer.setAttribute('data-pewter-ui', '1');
-    drawer.setAttribute('aria-label', 'Thread');
+    drawer.setAttribute('data-pt-mode', 'thread');
+    drawer.setAttribute('aria-label', 'Threads');
     drawer.innerHTML =
-      '<div class="pt-drawer-head">' +
-      '  <span style="display:inline-flex;color:var(--pt-accent);flex:none;">' +
-      THREAD_ICON_SVG +
-      '</span>' +
-      '  <div class="pt-drawer-titles">' +
-      '    <div class="pt-drawer-title" data-pt-title>Thread</div>' +
-      '    <div class="pt-drawer-sub" data-pt-sub></div>' +
-      '  </div>' +
-      '  <button type="button" class="pt-icon-btn" data-pt-pin title="Pin/unpin thread card in sidebar">' +
+      '<header class="pt-drawer-head">' +
+      '<button type="button" class="pt-icon-btn" data-pt-back title="All threads" aria-label="All threads">' +
+      ptIcon(ICON_ARROW_LEFT, '') +
+      '</button>' +
+      '<div class="pt-drawer-titles">' +
+      '<div class="pt-drawer-title" data-pt-title>Thread</div>' +
+      '<div class="pt-drawer-sub" data-pt-sub></div>' +
+      '</div>' +
+      '<div class="pt-drawer-actions">' +
+      '<button type="button" class="pt-icon-btn" data-pt-new title="New thread" aria-label="New thread">' +
+      ptIcon(ICON_THREAD_PLUS, '') +
+      '</button>' +
+      '<button type="button" class="pt-icon-btn" data-pt-pin data-pinned="0" aria-pressed="false" title="Pin thread" aria-label="Pin thread">' +
       PIN_ICON_SVG +
       '</button>' +
-      '  <button type="button" class="pt-icon-btn" data-pt-close title="Close thread (Esc)" aria-label="Close thread">✕</button>' +
+      '<button type="button" class="pt-icon-btn" data-pt-close title="Close (Esc)" aria-label="Close threads">' +
+      ptIcon(ICON_CROSS, '') +
+      '</button>' +
       '</div>' +
+      '</header>' +
       '<div class="pt-drawer-list" data-pt-list></div>' +
       '<div class="pt-drawer-foot">' +
-      '  <div class="pt-drawer-err" data-pt-err style="display:none;"></div>' +
-      '  <div class="pt-composer-row">' +
-      '    <textarea class="pt-composer-input" data-pt-input rows="2" placeholder="Reply in thread… (Enter to send, Shift+Enter for newline)"></textarea>' +
-      '    <button type="button" class="pt-send-btn" data-pt-send>Send</button>' +
-      '  </div>' +
+      '<div class="pt-drawer-err" data-pt-err role="alert" style="display:none;"></div>' +
+      '<div class="pt-composer-row">' +
+      '<textarea class="pt-composer-input" data-pt-input rows="1" placeholder="Reply in thread…" aria-label="Reply in thread"></textarea>' +
+      '<div class="pt-composer-after">' +
+      '<button type="button" class="pt-send-btn" data-pt-send title="Send" aria-label="Send">' +
+      ptIcon(ICON_SEND, '') +
+      '</button>' +
+      '</div>' +
+      '</div>' +
+      '<div class="pt-composer-hint" data-pt-hint></div>' +
       '</div>';
 
     drawer.querySelector('[data-pt-close]').addEventListener('click', function () {
       closeThreadDrawer();
+    });
+    drawer.querySelector('[data-pt-back]').addEventListener('click', function () {
+      openThreadListDrawer(threadUiState.roomId);
+    });
+    drawer.querySelector('[data-pt-new]').addEventListener('click', function () {
+      openNewThreadCreator(threadUiState.roomId, null);
     });
     drawer.querySelector('[data-pt-pin]').addEventListener('click', function () {
       toggleActiveThreadPin();
@@ -2019,13 +2504,22 @@
     sendBtn.addEventListener('click', function () {
       submitThreadComposer();
     });
+    inputEl.addEventListener('input', function () {
+      autosizeThreadComposer(inputEl);
+    });
     inputEl.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
-        ev.preventDefault();
-        submitThreadComposer();
-      } else if (ev.key === 'Escape') {
+      if (ev.key === 'Escape') {
         ev.preventDefault();
         closeThreadDrawer();
+        return;
+      }
+      if (ev.key !== 'Enter' || ev.isComposing) return;
+      // Mirrors Cinny's "Enter for newline" setting: off = Enter sends, on = Ctrl/⌘+Enter sends.
+      var enterForNewline = !!cinnySettings().enterForNewline;
+      var wantsSend = enterForNewline ? ev.ctrlKey || ev.metaKey : !ev.shiftKey;
+      if (wantsSend) {
+        ev.preventDefault();
+        submitThreadComposer();
       }
     });
 
@@ -2044,6 +2538,127 @@
     scheduleThreadsUiSync();
   }
 
+  function replyCountLabel(n) {
+    return n === 1 ? '1 reply' : n + ' replies';
+  }
+
+  function threadListSignature(roomId, items) {
+    var seenMap = loadSeenMap();
+    return (
+      roomId +
+      '|' +
+      items
+        .map(function (it) {
+          return (
+            it.rootId + ':' + it.count + ':' + it.latestTs + ':' +
+            (Number(seenMap[it.rootId] || 0) >= it.latestTs ? 's' : 'u') + ':' + it.title
+          );
+        })
+        .join(',')
+    );
+  }
+
+  // Header-button view: every thread in the room, newest activity first (same order as the sidebar).
+  function openThreadListDrawer(roomId) {
+    if (!roomId) return;
+    collapseCinnySideDrawerIfTight();
+    threadUiState.open = true;
+    threadUiState.mode = 'list';
+    threadUiState.roomId = roomId;
+    threadUiState.rootId = null;
+    threadUiState.rootEvent = null;
+    threadUiState.replies = [];
+    threadUiState.error = '';
+    renderThreadDrawerContents();
+    Promise.all([ensureRoomMembers(roomId), fetchRoomThreads(roomId, false)]).then(function () {
+      if (threadUiState.open && threadUiState.mode === 'list' && threadUiState.roomId === roomId) {
+        renderThreadDrawerContents();
+      }
+    });
+    scheduleThreadsUiSync();
+  }
+
+  function renderThreadListInto(listEl, roomId, settings) {
+    var rec = roomThreadsCache.get(roomId);
+    var items = (rec && rec.items) || [];
+    var seenMap = loadSeenMap();
+    var me = detectStoredUserId();
+    var prevTop = listEl.getAttribute('data-pt-key') === 'list|' + roomId ? listEl.scrollTop : 0;
+    listEl.setAttribute('data-pt-key', 'list|' + roomId);
+    listEl.innerHTML = '';
+
+    if (!rec) {
+      var loading = document.createElement('div');
+      loading.className = 'pt-note';
+      loading.textContent = 'Loading threads…';
+      listEl.appendChild(loading);
+      return;
+    }
+    if (items.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'pt-empty';
+      empty.innerHTML =
+        '<span class="pt-empty-title">No threads yet</span>' +
+        '<span>Threads keep a topic and its replies together, beside the room.</span>';
+      var startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'pt-text-btn';
+      startBtn.textContent = 'New thread';
+      startBtn.addEventListener('click', function () {
+        openNewThreadCreator(roomId, null);
+      });
+      empty.appendChild(startBtn);
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (var i = 0; i < items.length; i += 1) {
+      (function (item) {
+        var rootSender = (item.rootEvent && item.rootEvent.sender) || '';
+        var isUnread =
+          item.count > 0 &&
+          item.latestTs > Number(seenMap[item.rootId] || 0) &&
+          item.latestSender !== me;
+
+        var row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'pt-trow';
+        row.setAttribute('data-pt-thread', item.rootId);
+        if (isUnread) row.setAttribute('data-unread', '1');
+        row.appendChild(buildUserAvatarDom(roomId, rootSender));
+
+        var main = document.createElement('span');
+        main.className = 'pt-trow-main';
+        var title = document.createElement('span');
+        title.className = 'pt-trow-title';
+        title.textContent = item.title;
+        var meta = document.createElement('span');
+        meta.className = 'pt-trow-meta';
+        meta.textContent =
+          senderLabel(roomId, rootSender) +
+          ' · ' +
+          (item.count > 0 ? replyCountLabel(item.count) : 'No replies yet') +
+          ' · ' +
+          formatLocalTime(item.latestTs || item.rootTs, settings);
+        main.appendChild(title);
+        main.appendChild(meta);
+        row.appendChild(main);
+
+        if (isUnread) {
+          var dot = document.createElement('span');
+          dot.className = 'pewter-thread-dot';
+          dot.setAttribute('aria-label', 'Unread replies');
+          row.appendChild(dot);
+        }
+        row.addEventListener('click', function () {
+          openThreadDrawer(roomId, item.rootId, null);
+        });
+        listEl.appendChild(row);
+      })(items[i]);
+    }
+    listEl.scrollTop = prevTop;
+  }
+
   function renderThreadDrawerContents() {
     var drawer = ensureThreadDrawerDom();
     var titleEl = drawer.querySelector('[data-pt-title]');
@@ -2053,6 +2668,7 @@
     var errEl = drawer.querySelector('[data-pt-err]');
     var inputEl = drawer.querySelector('[data-pt-input]');
     var sendBtn = drawer.querySelector('[data-pt-send]');
+    var hintEl = drawer.querySelector('[data-pt-hint]');
 
     if (!threadUiState.open) {
       document.body.classList.remove('pewter-thread-drawer-open');
@@ -2060,7 +2676,12 @@
     }
     document.body.classList.add('pewter-thread-drawer-open');
 
-    var roomLabel = roomDisplayLabel(threadUiState.roomId || '');
+    var mode = threadUiState.mode;
+    var roomId = threadUiState.roomId || '';
+    var roomLabel = roomDisplayLabel(roomId);
+    var settings = cinnySettings();
+    drawer.setAttribute('data-pt-mode', mode);
+
     if (threadUiState.error) {
       errEl.style.display = 'block';
       errEl.textContent = threadUiState.error;
@@ -2069,89 +2690,151 @@
       errEl.textContent = '';
     }
     sendBtn.disabled = !!threadUiState.sending;
+    var sendHint = settings.enterForNewline
+      ? 'Ctrl + Enter to send'
+      : 'Enter to send · Shift + Enter for a new line';
+    autosizeThreadComposer(inputEl);
 
-    if (threadUiState.mode === 'create') {
+    if (mode === 'list') {
+      var listRec = roomThreadsCache.get(roomId);
+      var total = listRec && listRec.items ? listRec.items.length : 0;
+      titleEl.textContent = 'Threads';
+      subEl.textContent = roomLabel + (total > 0 ? ' · ' + (total === 1 ? '1 thread' : total + ' threads') : '');
+      threadUiState.listSig = threadListSignature(roomId, (listRec && listRec.items) || []);
+      renderThreadListInto(listEl, roomId, settings);
+      return;
+    }
+
+    if (mode === 'create') {
       titleEl.textContent = 'New thread';
-      subEl.textContent = roomLabel + ' · Creates a pinned thread card';
-      pinBtn.style.display = 'none';
-      inputEl.placeholder = 'Thread starter (e.g. 🧭 **Topic** — summary)…';
-      sendBtn.textContent = threadUiState.sending ? 'Creating…' : 'Create';
+      subEl.textContent = roomLabel;
+      inputEl.placeholder = 'Start a thread…';
+      inputEl.setAttribute('aria-label', 'Thread starter');
+      sendBtn.title = threadUiState.sending ? 'Creating…' : 'Create thread';
+      sendBtn.setAttribute('aria-label', sendBtn.title);
+      hintEl.textContent = sendHint;
+      listEl.setAttribute('data-pt-key', 'create|' + roomId);
       listEl.innerHTML =
-        '<div style="color:var(--pt-muted);font-size:13px;padding:8px 4px;">' +
-        'Start a new thread in <strong>' +
+        '<div class="pt-empty">' +
+        '<span class="pt-empty-title">Start a thread in ' +
         escapeHtml(roomLabel) +
-        '</strong>. Tip: lead with <code>**Title**</code> (optionally with an emoji) to set a crisp sidebar card label.' +
+        '</span>' +
+        '<span>The first line becomes its name in the sidebar. Lead with a bold title, ' +
+        'for example <code>🧭 **Topic**</code> and a one-line summary.</span>' +
         '</div>';
       return;
     }
 
-    pinBtn.style.display = 'inline-flex';
-    var roomRec = roomThreadsCache.get(threadUiState.roomId || '');
-    var isPinned = !!(roomRec && roomRec.pinnedSet && roomRec.pinnedSet.has(threadUiState.rootId));
-    pinBtn.setAttribute('data-pinned', isPinned ? '1' : '0');
-    pinBtn.title = isPinned ? 'Pinned in sidebar (click to unpin)' : 'Pin thread card in sidebar';
-    inputEl.placeholder = 'Reply in thread… (Enter to send, Shift+Enter for newline)';
-    sendBtn.textContent = threadUiState.sending ? 'Sending…' : 'Send';
+    var rootId = threadUiState.rootId;
+    var roomRec = roomThreadsCache.get(roomId);
+    var isPinned = !!(roomRec && roomRec.pinnedSet && roomRec.pinnedSet.has(rootId));
+    if (pinBtn.getAttribute('data-pinned') !== (isPinned ? '1' : '0')) {
+      pinBtn.setAttribute('data-pinned', isPinned ? '1' : '0');
+      pinBtn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+      pinBtn.innerHTML = ptIcon(isPinned ? ICON_PIN_FILLED : ICON_PIN, '');
+    }
+    pinBtn.title = isPinned ? 'Unpin thread' : 'Pin thread';
+    pinBtn.setAttribute('aria-label', pinBtn.title);
+    inputEl.placeholder = 'Reply in thread…';
+    inputEl.setAttribute('aria-label', 'Reply in thread');
+    sendBtn.title = threadUiState.sending ? 'Sending…' : 'Send';
+    sendBtn.setAttribute('aria-label', sendBtn.title);
+    hintEl.textContent = sendHint;
 
     var rootEv = threadUiState.rootEvent;
-    titleEl.textContent = rootEv ? extractThreadTitle(rootEv) : 'Thread';
     var replyCount = threadUiState.replies.length;
-    subEl.textContent =
-      roomLabel +
-      ' · ' +
-      (replyCount === 1 ? '1 reply' : replyCount + ' replies');
+    titleEl.textContent = rootEv ? extractThreadTitle(rootEv) : 'Thread';
+    subEl.textContent = roomLabel + ' · ' + replyCountLabel(replyCount);
 
+    // Keep the reader's place on background refreshes; follow the tail only when already there.
+    var viewKey = 'thread|' + roomId + '|' + rootId;
+    var sameView = listEl.getAttribute('data-pt-key') === viewKey;
+    var prevTop = listEl.scrollTop;
+    var wasAtEnd = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 48;
+    listEl.setAttribute('data-pt-key', viewKey);
     listEl.innerHTML = '';
+
     if (threadUiState.loading && !rootEv) {
       var loadDiv = document.createElement('div');
-      loadDiv.style.cssText = 'color:var(--pt-muted);font-size:13px;padding:10px 4px;';
+      loadDiv.className = 'pt-note';
       loadDiv.textContent = 'Loading thread…';
       listEl.appendChild(loadDiv);
       return;
     }
 
-    function appendEventCard(ev, isRoot) {
+    var sampledColors = sampleTimelineNameColors(roomId);
+    var legacyColors = !!settings.legacyUsernameColor;
+
+    // Cinny "Modern" row: 36px avatar gutter, coloured name + right-aligned time, 15/22 body;
+    // a message from the same sender within 2 minutes collapses under the previous one.
+    function appendEventRow(ev, isRoot, prevEv) {
       if (!ev) return;
-      var card = document.createElement('div');
-      card.className = 'pt-msg' + (isRoot ? ' pt-msg-root' : '');
-      var meta = document.createElement('div');
-      meta.className = 'pt-msg-meta';
-      var sEl = document.createElement('span');
-      sEl.className = 'pt-msg-sender';
-      sEl.textContent = senderLabel(threadUiState.roomId, ev.sender);
-      var tEl = document.createElement('span');
-      tEl.className = 'pt-msg-time';
-      tEl.textContent = formatUtcTime(ev.origin_server_ts);
-      meta.appendChild(sEl);
-      meta.appendChild(tEl);
+      var ts = Number(ev.origin_server_ts || 0);
+      var collapsed =
+        !isRoot &&
+        !!prevEv &&
+        prevEv.sender === ev.sender &&
+        Math.abs(ts - Number(prevEv.origin_server_ts || 0)) < 120000;
+      var timeText = formatLocalTime(ts, settings);
+
+      var row = document.createElement('div');
+      row.className = 'pt-msg' + (isRoot ? ' pt-msg-root' : '');
+      if (ev.event_id) row.setAttribute('data-pt-event', ev.event_id);
+
+      var gutter = document.createElement('div');
+      gutter.className = 'pt-msg-gutter';
+      var main = document.createElement('div');
+      main.className = 'pt-msg-main';
+
+      if (collapsed) {
+        row.setAttribute('data-collapsed', '1');
+        row.title = timeText;
+      } else {
+        gutter.appendChild(buildUserAvatarDom(roomId, ev.sender));
+        var meta = document.createElement('div');
+        meta.className = 'pt-msg-meta';
+        var sEl = document.createElement('span');
+        sEl.className = 'pt-msg-sender';
+        sEl.textContent = senderLabel(roomId, ev.sender);
+        sEl.title = ev.sender || '';
+        var nameColor = resolveUserNameColor(roomId, ev.sender, sampledColors, legacyColors);
+        if (nameColor) sEl.style.color = nameColor;
+        var tEl = document.createElement('time');
+        tEl.className = 'pt-msg-time';
+        tEl.textContent = timeText;
+        if (ts) {
+          var when = new Date(ts);
+          tEl.setAttribute('datetime', when.toISOString());
+          tEl.title = when.toLocaleString();
+        }
+        meta.appendChild(sEl);
+        meta.appendChild(tEl);
+        main.appendChild(meta);
+      }
 
       var bodyWrap = document.createElement('div');
       bodyWrap.className = 'pt-msg-body';
       bodyWrap.appendChild(buildMessageBodyDom(ev));
+      main.appendChild(bodyWrap);
 
-      card.appendChild(meta);
-      card.appendChild(bodyWrap);
-      listEl.appendChild(card);
+      row.appendChild(gutter);
+      row.appendChild(main);
+      listEl.appendChild(row);
     }
 
     if (rootEv) {
-      appendEventCard(rootEv, true);
+      appendEventRow(rootEv, true, null);
     }
 
     var divLine = document.createElement('div');
     divLine.className = 'pt-divider';
-    divLine.textContent =
-      replyCount === 0
-        ? 'No replies yet'
-        : replyCount === 1
-          ? '1 reply'
-          : replyCount + ' replies';
+    divLine.textContent = replyCount === 0 ? 'No replies yet' : replyCountLabel(replyCount);
     listEl.appendChild(divLine);
 
     for (var i = 0; i < threadUiState.replies.length; i += 1) {
-      appendEventCard(threadUiState.replies[i], false);
+      appendEventRow(threadUiState.replies[i], false, i > 0 ? threadUiState.replies[i - 1] : null);
     }
-    listEl.scrollTop = listEl.scrollHeight;
+    listEl.scrollTop = !sameView || wasAtEnd ? listEl.scrollHeight : prevTop;
   }
 
   function loadActiveThreadMessages(showSpinner) {
@@ -2376,6 +3059,7 @@
 
   function submitThreadComposer() {
     if (threadUiState.sending || !threadUiState.open || !threadUiState.roomId) return;
+    if (threadUiState.mode === 'list') return;
     var drawer = ensureThreadDrawerDom();
     var inputEl = drawer.querySelector('[data-pt-input]');
     var body = String((inputEl && inputEl.value) || '').trim();
@@ -2470,11 +3154,14 @@
       });
   }
 
+  // Structure contract (web/test_web.py): tree.children = [head, .pewter-thread-cards],
+  // and every .pewter-thread-card's first child is its title span.
   function buildSidebarThreadTreeDom(roomId, record, roomAnchor) {
     var items = (record && record.items) || [];
     var collapsed = isRoomThreadsCollapsed(roomId);
     var seenMap = loadSeenMap();
     var me = detectStoredUserId();
+    var countLabel = items.length === 1 ? '1 thread' : items.length + ' threads';
 
     var wrap = document.createElement('div');
     wrap.className = 'pewter-thread-tree';
@@ -2486,9 +3173,13 @@
     var toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'pewter-thread-toggle';
-    toggle.textContent =
-      (collapsed ? '▸ ' : '▾ ') +
-      (items.length === 1 ? '1 thread' : items.length + ' threads');
+    toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    toggle.title = collapsed ? 'Show threads' : 'Hide threads';
+    toggle.innerHTML =
+      ptIcon(collapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_BOTTOM, 'pt-ico-50') +
+      '<span class="pewter-thread-toggle-label">' +
+      escapeHtml(countLabel) +
+      '</span>';
     toggle.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2501,7 +3192,7 @@
     addBtn.className = 'pewter-thread-add';
     addBtn.title = 'New thread';
     addBtn.setAttribute('aria-label', 'New thread');
-    addBtn.textContent = '+';
+    addBtn.innerHTML = ptIcon(ICON_PLUS, 'pt-ico-50');
     addBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2533,9 +3224,16 @@
           var btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'pewter-thread-card';
-          if (isActive) btn.setAttribute('data-active', '1');
+          // Cinny's own vocabulary: filled row = open, bold + dot = unread (never bold for "open").
+          if (isActive) {
+            btn.setAttribute('data-active', '1');
+            btn.setAttribute('aria-current', 'true');
+          }
           if (isUnread) btn.setAttribute('data-unread', '1');
-          btn.title = item.title + (item.count > 0 ? ' (' + item.count + ' replies)' : '');
+          btn.title =
+            item.title +
+            (item.count > 0 ? ' · ' + (item.count === 1 ? '1 reply' : item.count + ' replies') : '') +
+            (isUnread ? ' · unread' : '');
 
           var titleSpan = document.createElement('span');
           titleSpan.className = 'pewter-thread-card-title';
@@ -2548,6 +3246,7 @@
             btn.appendChild(dot);
           }
           if (item.count > 0) {
+            // A quiet numeral, not a pill: pills are Cinny's unread/mention badges.
             var cnt = document.createElement('span');
             cnt.className = 'pewter-thread-count';
             cnt.textContent = String(item.count);
@@ -2646,6 +3345,93 @@
     }
   }
 
+  // Cinny already renders `[Thread] ↳ Name excerpt…` above every thread reply. The "Thread" part is
+  // <button data-event-id="<thread root id>">…Thread</button>; the excerpt is a second button that
+  // jumps to the replied-to message. (Hover-toolbar buttons also carry data-event-id, but with the
+  // message's own id, hence the `=== mid` skip.)
+  function findCinnyThreadIndicator(msgEl, mid) {
+    var btns = msgEl.querySelectorAll('button[data-event-id]');
+    for (var i = 0; i < btns.length; i += 1) {
+      var eid = btns[i].getAttribute('data-event-id');
+      if (!eid || eid === mid) continue;
+      if ((btns[i].textContent || '').trim() === 'Thread') return btns[i];
+    }
+    return null;
+  }
+
+  // Click = open the thread drawer; modified click keeps Cinny's native jump-to-root.
+  function hookCinnyThreadIndicator(btn) {
+    if (btn.getAttribute('data-pewter-thread-hook') === '1') return;
+    btn.setAttribute('data-pewter-thread-hook', '1');
+    btn.setAttribute('title', 'Open thread');
+    btn.addEventListener('click', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      var rootId = btn.getAttribute('data-event-id'); // read live: React may recycle the node
+      var roomKey = currentActiveRoomKey();
+      if (!rootId || !roomKey) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      resolveRoomKeyToId(roomKey).then(function (rid) {
+        if (rid) openThreadDrawer(rid, rootId, null);
+      });
+    });
+  }
+
+  // The column holding reply row / body / reactions (Cinny gives it inline `max-width: 100%`),
+  // so the summary lines up with the message text instead of sitting under the avatar.
+  function findMessageContentColumn(msgEl) {
+    var cands = msgEl.querySelectorAll('div[style*="max-width: 100%"]');
+    for (var i = 0; i < cands.length; i += 1) {
+      if (!cands[i].closest('[data-pewter-ui]')) return cands[i];
+    }
+    return null;
+  }
+
+  function syncHeaderThreadsButton(roomId, threadCount) {
+    var roomCol = findMainRoomColumn();
+    var headerEl = roomCol && roomCol.firstElementChild;
+    if (!headerEl) return;
+    var pressed = !!(threadUiState.open && threadUiState.roomId === roomId);
+    var sig = threadCount + '|' + (pressed ? '1' : '0');
+    var btn = headerEl.querySelector('[data-pewter-new-thread-hdr]');
+    if (!btn) {
+      var headerRow =
+        headerEl.children.length === 1 && headerEl.firstElementChild
+          ? headerEl.firstElementChild
+          : headerEl;
+      var rightBox = headerRow.lastElementChild || headerRow;
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pewter-header-threads-btn';
+      btn.setAttribute('data-pewter-ui', '1');
+      btn.setAttribute('data-pewter-new-thread-hdr', '1');
+      btn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var rid = btn.dataset.pewterRoomId;
+        if (threadUiState.open && threadUiState.mode === 'list' && threadUiState.roomId === rid) {
+          closeThreadDrawer();
+        } else {
+          openThreadListDrawer(rid);
+        }
+      });
+      rightBox.insertBefore(btn, rightBox.firstChild);
+    }
+    btn.dataset.pewterRoomId = roomId;
+    if (btn.dataset.pewterSig === sig) return;
+    btn.dataset.pewterSig = sig;
+    btn.title = 'Threads';
+    btn.setAttribute(
+      'aria-label',
+      threadCount > 0 ? 'Threads (' + threadCount + ')' : 'Threads'
+    );
+    btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+    // Same anatomy as Cinny's Pinned Messages button: Secondary pill badge top-left, icon fills while open.
+    btn.innerHTML =
+      (threadCount > 0 ? '<span class="pt-badge">' + threadCount + '</span>' : '') +
+      ptIcon(pressed ? ICON_THREAD_FILLED : ICON_THREAD, '');
+  }
+
   function syncRoomHeaderAndTimelineThreads() {
     if (!storedAccessToken()) return;
     var roomKey = currentActiveRoomKey();
@@ -2661,64 +3447,61 @@
           byRoot.set(items[i].rootId, items[i]);
         }
         var replyToRoot = (rec && rec.replyToRoot) || new Map();
+        var settings = cinnySettings();
 
-        // Mount "+ Thread" button in room header's right-hand action cluster (before Search/Pins/Members)
-        var roomCol = findMainRoomColumn();
-        var headerEl = roomCol && roomCol.firstElementChild;
-        if (headerEl) {
-          var existingHdrBtn = headerEl.querySelector('[data-pewter-new-thread-hdr]');
-          var hdrCountStr = items.length > 0 ? '+ Thread (' + items.length + ')' : '+ Thread';
-          if (!existingHdrBtn) {
-            var headerRow =
-              headerEl.children.length === 1 && headerEl.firstElementChild
-                ? headerEl.firstElementChild
-                : headerEl;
-            var rightBox = headerRow.lastElementChild || headerRow;
-            var hbtn = document.createElement('button');
-            hbtn.type = 'button';
-            hbtn.className = 'pewter-header-threads-btn';
-            hbtn.setAttribute('data-pewter-ui', '1');
-            hbtn.setAttribute('data-pewter-new-thread-hdr', '1');
-            hbtn.title = 'Start a new thread in this channel';
-            hbtn.dataset.pewterRoomId = roomId;
-            hbtn.dataset.pewterLabel = hdrCountStr;
-            hbtn.innerHTML = THREAD_ICON_SVG + '<span>' + escapeHtml(hdrCountStr) + '</span>';
-            hbtn.addEventListener('click', function (ev) {
-              ev.preventDefault();
-              ev.stopPropagation();
-              openNewThreadCreator(hbtn.dataset.pewterRoomId || roomId, null);
-            });
-            rightBox.insertBefore(hbtn, rightBox.firstChild);
-          } else {
-            existingHdrBtn.dataset.pewterRoomId = roomId;
-            if (existingHdrBtn.dataset.pewterLabel !== hdrCountStr) {
-              existingHdrBtn.dataset.pewterLabel = hdrCountStr;
-              existingHdrBtn.innerHTML =
-                THREAD_ICON_SVG + '<span>' + escapeHtml(hdrCountStr) + '</span>';
-            }
+        syncHeaderThreadsButton(roomId, items.length);
+
+        // An open "all threads" list follows the room being viewed and refreshes on new activity.
+        if (threadUiState.open && threadUiState.mode === 'list') {
+          if (threadUiState.roomId !== roomId) {
+            openThreadListDrawer(roomId);
+          } else if (threadUiState.listSig !== threadListSignature(roomId, items)) {
+            renderThreadDrawerContents();
           }
         }
 
-        // Annotate root messages and known thread replies in main timeline
         var msgNodes = document.querySelectorAll('[data-message-id]');
         for (var m = 0; m < msgNodes.length; m += 1) {
           (function (msgEl) {
             var mid = msgEl.getAttribute('data-message-id');
             if (!mid) return;
             var rootInfo = byRoot.get(mid);
-            var parentRootId = !rootInfo ? replyToRoot.get(mid) : null;
-            var parentInfo = parentRootId ? byRoot.get(parentRootId) : null;
-            var existingBadge = msgEl.querySelector('[data-pewter-msg-thread]');
+            var parentRootId = null;
+            var nativeRow = null;
 
-            if (!rootInfo && !parentRootId) {
+            if (!rootInfo) {
+              nativeRow = findCinnyThreadIndicator(msgEl, mid);
+              if (nativeRow) {
+                // Cinny's own row already says "Thread ↳ …": make it open the drawer, add nothing.
+                parentRootId = nativeRow.getAttribute('data-event-id');
+                replyToRoot.set(mid, parentRootId);
+                hookCinnyThreadIndicator(nativeRow);
+              } else {
+                parentRootId = replyToRoot.get(mid) || null;
+              }
+            }
+
+            var existingBadge = msgEl.querySelector('[data-pewter-msg-thread]');
+            var parentInfo = parentRootId ? byRoot.get(parentRootId) : null;
+            var needsBadge = !!rootInfo || (!!parentRootId && !nativeRow);
+            if (!needsBadge) {
               if (existingBadge) existingBadge.remove();
               return;
             }
 
+            var pillMeta =
+              rootInfo && rootInfo.count > 0 && rootInfo.latestTs
+                ? 'Last reply ' + formatLocalTime(rootInfo.latestTs, settings)
+                : '';
             var sig = rootInfo
-              ? 'root:' + rootInfo.rootId + ':' + rootInfo.count
+              ? 'root:' + rootInfo.rootId + ':' + rootInfo.count + ':' + pillMeta
               : 'reply:' + parentRootId + ':' + ((parentInfo && parentInfo.title) || '');
-            if (existingBadge && existingBadge.dataset.pewterSig === sig) return;
+            if (existingBadge && existingBadge.dataset.pewterSig === sig) {
+              // React appends late children (e.g. first reaction) after us; stay last.
+              var holder = existingBadge.parentNode;
+              if (holder && holder.lastElementChild !== existingBadge) holder.appendChild(existingBadge);
+              return;
+            }
             if (existingBadge) existingBadge.remove();
 
             var badge = document.createElement('button');
@@ -2728,22 +3511,29 @@
             badge.dataset.pewterSig = sig;
 
             if (rootInfo) {
+              // Thread summary under a root: a sibling of Cinny's reaction chips.
               badge.className = 'pewter-timeline-pill';
-              var pillLabel =
-                rootInfo.count > 0
-                  ? (rootInfo.count === 1 ? '1 reply' : rootInfo.count + ' replies') +
-                    ' · View thread'
-                  : 'Open thread';
-              badge.innerHTML = THREAD_ICON_SVG + '<span>' + escapeHtml(pillLabel) + '</span>';
+              badge.title = 'Open thread';
+              badge.innerHTML =
+                ptIcon(ICON_THREAD, 'pt-ico-50') +
+                '<span class="pewter-tl-count">' +
+                escapeHtml(rootInfo.count > 0 ? replyCountLabel(rootInfo.count) : 'Open thread') +
+                '</span>' +
+                (pillMeta ? '<span class="pewter-tl-meta">' + escapeHtml(pillMeta) + '</span>' : '');
               badge.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
                 openThreadDrawer(roomId, rootInfo.rootId, null);
               });
-            } else if (parentRootId) {
+            } else {
+              // Fallback only: a known thread reply for which Cinny rendered no "Thread" row.
               badge.className = 'pewter-timeline-chip';
-              var chipLabel = '↪ in ' + ((parentInfo && parentInfo.title) || 'thread');
-              badge.innerHTML = THREAD_ICON_SVG + '<span>' + escapeHtml(chipLabel) + '</span>';
+              badge.title = 'Open thread';
+              badge.innerHTML =
+                ptIcon(ICON_THREAD, 'pt-ico-50') +
+                '<span>' +
+                escapeHtml('In ' + ((parentInfo && parentInfo.title) || 'thread')) +
+                '</span>';
               badge.addEventListener('click', function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
@@ -2751,7 +3541,13 @@
               });
             }
 
-            msgEl.appendChild(badge);
+            var mount = findMessageContentColumn(msgEl);
+            if (mount) {
+              mount.appendChild(badge);
+            } else {
+              badge.className += ' pewter-tl-outdent';
+              msgEl.appendChild(badge);
+            }
           })(msgNodes[m]);
         }
       });
