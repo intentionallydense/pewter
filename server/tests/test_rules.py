@@ -1,8 +1,8 @@
 """The wake rules engine, fed hand-made /sync responses with a fake clock."""
 import unittest
 
-from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, QUIET_TYPE, RATE_N, SETTINGS_TYPE, Engine, clean,
-                         ligand_spawn_allowed, parse_wake)
+from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, QUIET_TYPE, RATE_N, ROOM_HOP_S, SETTINGS_TYPE,
+                         Engine, clean, ligand_spawn_allowed, parse_wake)
 
 S = ":pewter.test"
 ADM, MICA, WEFT, BEE, LUNA = (f"@{n}{S}" for n in ("admin", "mica", "weft", "bee", "luna"))
@@ -296,19 +296,41 @@ class Guards(Sim):
 
     def test_hops_per_thread(self):
         root = self.post(GEN, ADM, "root")
-        for _ in range(3):
-            self.post(GEN, BEE, "in thread", thread=root["event_id"])
+        for i in range(3):
+            self.post(GEN, BEE if i % 2 == 0 else WEFT, "in thread", thread=root["event_id"])
         self.post(GEN, LUNA, "@bee top level", mentions=[BEE])          # top level: last was human
         self.assertEqual(len(self.due()), 1)
         self.post(GEN, LUNA, "@bee in thread", mentions=[BEE], thread=root["event_id"])
         self.assertEqual(self.due(), [])
 
     def test_unknown_sender_counts_as_agent(self):
-        stranger = "@who" + S
-        for _ in range(3):
-            self.post(GEN, stranger, "hm")
-        self.post(GEN, stranger, "@bee hey", mentions=[BEE])
+        s1, s2 = "@who1" + S, "@who2" + S
+        for i in range(3):
+            self.post(GEN, s1 if i % 2 == 0 else s2, "hm")
+        self.post(GEN, s2, "@bee hey", mentions=[BEE])
         self.assertEqual(self.due(), [])
+
+    def test_same_sender_consecutive_lines_one_hop(self):
+        prev = self.post(GEN, ADM, "go ahead")
+        self.due()
+        self.post(GEN, WEFT, "part 1 of thought")
+        p2 = self.post(GEN, WEFT, "@bee part 2 of same turn", mentions=[BEE])
+        self.assertEqual(len(self.jobs(BEE)), 1)
+        self.mark_read(BEE, GEN, p2)
+        p3 = self.post(GEN, BEE, "@weft got both lines", mentions=[WEFT])
+        self.assertEqual(len(self.jobs(WEFT)), 1)       # hop 2 (< HOP_LIMIT=3) because Weft's 2 lines stayed hop 1
+        self.mark_read(WEFT, GEN, p3)
+        self.post(GEN, WEFT, "@bee ping-pong", mentions=[BEE])
+        self.assertEqual(self.jobs(BEE), [])            # hop 3 suppressed
+
+    def test_room_hops_decay_after_idle(self):
+        for i in range(3):
+            self.post(GEN, BEE if i % 2 == 0 else LUNA, "chat")
+        self.post(GEN, WEFT, "@bee blocked now", mentions=[BEE])
+        self.assertEqual(self.due(), [])
+        self.now += ROOM_HOP_S + 60
+        self.post(GEN, WEFT, "@bee 31m later, GPU finished", mentions=[BEE])
+        self.assertEqual(len(self.jobs(BEE)), 1)
 
     def test_at_room_only_from_humans(self):
         self.post(GEN, WEFT, "@room agents assemble", room_mention=True)

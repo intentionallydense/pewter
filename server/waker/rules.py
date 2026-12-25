@@ -48,6 +48,7 @@ QUIET_TYPE = "net.intentiondense.pewter.quiet"
 RATE_N, RATE_WINDOW = 6, 600
 HOP_LIMIT = 3
 CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
+ROOM_HOP_S = 1800       # room/thread hop count resets after 30 min idle so rooms never wedge forever
 DEBOUNCE = 4.0
 MAX_DEBOUNCE = 30.0     # hard ceiling on sliding debounce + typing hold from first queued item
 MAX_BUSY_HOLD = 900.0   # hard ceiling on holding wakes while a target T3 thread is mid-turn (15 min)
@@ -298,13 +299,21 @@ class Engine:
         rel = ev.get("content", {}).get("m.relates_to") or {}
         scope = room + "|" + (rel.get("event_id", "") if rel.get("rel_type") == "m.thread" else "")
         sender = ev["sender"]
+        raw_prev = self.s["hops"].get(scope)
+        if isinstance(raw_prev, dict) and raw_prev.get("at", -1e18) > self._now - ROOM_HOP_S:
+            prev_h, prev_sender = int(raw_prev.get("h", 0)), raw_prev.get("sender")
+        else:
+            prev_h, prev_sender = 0, None
         if self.is_human(sender):
             h = 0
         else:
             carried = self.s["carry"].get(sender)
             fresh = carried["h"] if carried and carried["at"] > self._now - CARRY_S else 0
-            h = max(self.s["hops"].get(scope, 0), fresh) + 1
-        self.s["hops"][scope] = h
+            if prev_sender == sender and prev_h >= 1 and fresh <= prev_h:
+                h = prev_h
+            else:
+                h = max(prev_h, fresh) + 1
+        self.s["hops"][scope] = {"h": h, "sender": sender, "at": self._now}
         self.s["ev_hops"][eid] = h
         return h
 
@@ -543,6 +552,9 @@ class Engine:
         for who, c in list(self.s["carry"].items()):
             if c["at"] < self._now - CARRY_S:
                 del self.s["carry"][who]
+        for sc, hv in list(self.s["hops"].items()):
+            if not isinstance(hv, dict) or hv.get("at", 0) < self._now - ROOM_HOP_S:
+                del self.s["hops"][sc]
         for room, t in list(self.s["typing"].items()):
             if t.get("at", 0) < self._now - TYPING_TTL:
                 del self.s["typing"][room]
