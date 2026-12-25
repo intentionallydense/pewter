@@ -61,6 +61,10 @@ class Sim(unittest.TestCase):
     def jobs(self, agent, settle=5):
         return [j for j in self.due(settle) if j["agent"] == agent]
 
+    def mark_read(self, agent, room, ev):
+        eid = ev["event_id"] if isinstance(ev, dict) else ev
+        self.sync(agent, {room: {"account_data": [{"type": "m.fully_read", "content": {"event_id": eid}}]}})
+
 
 class Policy(Sim):
     def test_initial_sync_never_wakes(self):
@@ -232,12 +236,35 @@ class Debounce(Sim):
         [j] = self.jobs(BEE)
         self.assertEqual(j["rooms"][0]["count"], 1)
 
+    def test_one_wake_per_room_until_read(self):
+        """Sylvia 12-25 11:44: wake once on the first unread message in a room; stay quiet on that
+        room until the agent's read marker advances past the wake, then arm again."""
+        self.post(GEN, ADM, "@bee first", mentions=[BEE], to=(BEE,))
+        self.assertEqual(len(self.jobs(BEE)), 1)
+        # Subsequent arrivals in GEN (minutes apart, different senders) do NOT re-wake while unread
+        self.now += 30
+        self.post(GEN, MICA, "@bee second", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.jobs(BEE), [])
+        self.now += 30
+        e3 = self.post(GEN, ADM, "@bee third", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.jobs(BEE), [])
+        # Another room (DM) still wakes normally while GEN is latched unread
+        self.post(DM, ADM, "separate room", to=(BEE,))
+        self.assertEqual(len(self.jobs(BEE)), 1)
+        # Once BEE reads GEN, the latch clears and the next message wakes again
+        self.mark_read(BEE, GEN, e3)
+        self.post(GEN, ADM, "@bee fourth after read", mentions=[BEE], to=(BEE,))
+        self.assertEqual(len(self.jobs(BEE)), 1)
+
 
 class Guards(Sim):
     def test_rate_limit_queues_and_delivers_when_window_opens(self):
         for i in range(RATE_N + 2):
-            self.post(GEN, ADM, f"@bee {i}", mentions=[BEE])
-            self.assertEqual(len(self.jobs(BEE, settle=30)), 1 if i < RATE_N else 0)
+            e = self.post(GEN, ADM, f"@bee {i}", mentions=[BEE])
+            got = self.jobs(BEE, settle=30)
+            self.assertEqual(len(got), 1 if i < RATE_N else 0)
+            if got:
+                self.mark_read(BEE, GEN, e)
         # No extra message needed: once the oldest delivered wake ages out of RATE_WINDOW,
         # the held messages coalesce and deliver automatically.
         [j] = self.jobs(BEE, settle=600)
@@ -246,12 +273,13 @@ class Guards(Sim):
         self.assertIn("held back", j["text"])
 
     def test_agent_chain_stops(self):
-        self.post(GEN, ADM, "@bee start", mentions=[BEE])
+        prev = self.post(GEN, ADM, "@bee start", mentions=[BEE])
         self.due()
         pair, woke = [BEE, LUNA], []
         for i in range(5):
             a, b = pair[i % 2], pair[(i + 1) % 2]
-            self.post(GEN, a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
+            self.mark_read(a, GEN, prev)
+            prev = self.post(GEN, a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
             woke.append(bool(self.jobs(b)))
         self.assertEqual(woke, [True, True, False, False, False])
         self.assertEqual(HOP_LIMIT, 3)
@@ -297,9 +325,10 @@ class Guards(Sim):
         pl = {"type": "m.room.power_levels", "state_key": "", "event_id": "$pl",
               "content": {"users": {ADM: 100, WEFT: 50}, "users_default": 0}}
         self.sync(BEE, {GEN: {"timeline": [pl]}})
-        self.post(GEN, WEFT, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
+        e1 = self.post(GEN, WEFT, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
         [j] = self.due()
         self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True}])
+        self.mark_read(BEE, GEN, e1)
         self.post(GEN, MICA, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))   # mica: PL default 0 here
         [j] = self.due()
         self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": False}])

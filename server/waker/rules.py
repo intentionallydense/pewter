@@ -309,9 +309,11 @@ class Engine:
         if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
             return
         if initial:
+            A["read"][room] = max(A["read"].get(room, 0), i)
             A["woken"][room] = max(A["woken"].get(room, 0), i)
             return
-        if not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room):
+        if (not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room)
+                or A["woken"].get(room, 0) > A["read"].get(room, 0)):
             return
         ts = ev.get("origin_server_ts")
         if ts is not None and ts / 1000 < now - self.stale:
