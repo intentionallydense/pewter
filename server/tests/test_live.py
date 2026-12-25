@@ -45,7 +45,9 @@ class Live(unittest.TestCase):
 
     def cli(self, token, *argv):
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"PEWTER_HS": self.url, "PEWTER_TOKEN": token}):
+        env = {"PEWTER_HS": self.url, "PEWTER_TOKEN": token,         # never the real ~/.config/pewter/cli.json
+               "PEWTER_CONFIG": str(Path(self.tmp.name) / "no-cli.json")}
+        with mock.patch.dict(os.environ, env):
             pewter.main(list(argv), out=buf)
         return buf.getvalue()
 

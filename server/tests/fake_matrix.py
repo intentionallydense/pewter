@@ -26,6 +26,8 @@ class Fake:
         self.cond = threading.Condition()
         self.n = 0
         self.searches: list[dict] = []
+        self.media: dict[str, tuple[bytes, str, str | None]] = {}     # media id -> (bytes, content type, filename)
+        self.max_upload = 25 * 1024 * 1024
 
     # -- helpers used by tests directly --------------------------------------------
 
@@ -166,6 +168,41 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def reply_bytes(self, code, data, ctype, filename=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def media(self, method, url, qs):
+        """Media repo: POST /_matrix/media/v3/upload and the authenticated (spec v1.11)
+        GET /_matrix/client/v1/media/download/{server}/{id}[/{name}]. Legacy unauthenticated
+        /_matrix/media/v3/download is off, as on Pewter."""
+        F = self.fake
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > F.max_upload:
+            return self.err(413, "M_TOO_LARGE", "too large")
+        data = self.rfile.read(n) if n else b""
+        if (self.headers.get("Authorization") or "")[7:] not in F.tokens:
+            return self.err(401, "M_MISSING_TOKEN", "media needs a token")
+        p = unquote(url.path)
+        if p == "/_matrix/media/v3/upload" and method == "POST":
+            with F.cond:
+                F.n += 1
+                mid = f"m{F.n}"
+            F.media[mid] = (data, self.headers.get("Content-Type") or "application/octet-stream", qs.get("filename"))
+            return self.reply(200, {"content_uri": f"mxc://{SERVER}/{mid}"})
+        m = re.fullmatch(r"/_matrix/client/v1/media/download/([^/]+)/([^/]+)(?:/[^/]+)?", p)
+        if m and method == "GET":
+            if m.group(1) != SERVER or m.group(2) not in F.media:
+                return self.err(404, "M_NOT_FOUND", "no media")
+            data, ctype, name = F.media[m.group(2)]
+            return self.reply_bytes(200, data, ctype, name)
+        return self.err(404, "M_UNRECOGNIZED", f"fake server has no {method} {p}")
+
     def reply(self, code, obj):
         data = json.dumps(obj).encode()
         self.send_response(code)
@@ -181,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
         F = self.fake
         url = urlsplit(self.path)
         qs = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if not url.path.startswith("/_matrix/client/v3/"):
+            return self.media(method, url, qs)
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n)) if n else {}
         tok = (self.headers.get("Authorization") or "")[7:]

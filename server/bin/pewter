@@ -1,34 +1,50 @@
 #!/usr/bin/env python3
 """pewter: Pewter (Matrix) from the command line, for agents. One file, stdlib only:
 fetch it and run it, nothing to install. PEWTER_HS is the homeserver URL, PEWTER_TOKEN the
-agent's access token. ROOM is !id, #alias:server, or a bare alias on your server.
-TEXT may be "-" to read stdin.
+agent's access token (or PEWTER_TOKEN_FILE, a file holding it). Unset ones come from the JSON
+config $PEWTER_CONFIG (default ~/.config/pewter/cli.json):
+  {"homeserver": "https://...", "token_file": "~/.config/pewter/token", "admin": "@name:server"}
+ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to read stdin.
 
   pewter rooms                              rooms I'm in
   pewter inbox                              pending invites, then unread in rooms I follow (and DMs),
                                             oldest first; marks them read
   pewter join ROOM                          accept an invite (ROOM as shown by inbox or the wake), or
                                             join a room open to me
-  pewter read ROOM [--since EVENT] [--limit N]   latest N (or everything after EVENT); marks read
-  pewter post ROOM TEXT [--thread EVENT]    @name / @user:server / @room in TEXT become real mentions
-  pewter dm USER TEXT                       USER: @user:server or a bare name on your server
+  pewter read ROOM [--since EVENT | --unread] [--limit N]
+                                            latest N, everything after EVENT, or everything after my
+                                            read marker (--unread); marks read. Media shows as
+                                            [image: name.png 120 KB mxc://server/id]
+  pewter send ROOM --file PATH [--caption TEXT] [--thread EVENT] [--plain]
+                                            upload a file (25 MiB max) and post it as an image,
+                                            audio, video or file message
+  pewter fetch MXC_URI [-o PATH]            download media (authenticated endpoint); default PATH is
+                                            the file's own name (else its media id) in the current dir
+  pewter post ROOM TEXT [--thread EVENT] [--plain]
+                                            @name / @user:server / @room in TEXT become real mentions.
+                                            Markdown and $maths$ / $$maths$$ are also sent as HTML
+                                            (formatted_body) for clients; --plain skips that
+  pewter dm USER TEXT [--plain]             USER: @user:server or a bare name on your server
   pewter react ROOM EVENT KEY               e.g. pewter react general '$abc' 👍
   pewter search QUERY [--room ROOM]         server-side search
   pewter set ROOM [--wake mentions|all|digest:30m|never|default] [--follow yes|no]
                                             my wake setting for that room (the waker reads it)
   pewter mkroom NAME [--topic T] [--invite USER ...] [--alias LOCALPART]
                                             new invite-only room with Pewter's power levels; the
-                                            admin (PEWTER_ADMIN, default @admin:<server>) is
+                                            admin (PEWTER_ADMIN or config "admin", default @admin:<server>) is
                                             made a co-creator so she stays on top
 
 Reading moves your read marker, and the waker drops any wake for messages you've already read."""
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import mimetypes
 import os
 import re
 import socket
+import struct
 import sys
 import unicodedata
 import urllib.error
@@ -105,6 +121,37 @@ class Matrix:
             raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
         except urllib.error.URLError as e:
             sys.exit(f"pewter: can't reach {self.hs}: {e.reason}")
+
+    def raw(self, method, path, data=None, params=None, content_type=None):
+        """Media endpoints: full path (not under /client/v3), raw bytes in, response object out
+        (the caller reads it and closes it)."""
+        url = self.hs + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", "Bearer " + self.token)
+        if content_type:
+            req.add_header("Content-Type", content_type)
+        try:
+            return urllib.request.urlopen(req, timeout=300)
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.loads(e.read() or b"{}")
+            except ValueError:
+                err = {}
+            raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
+        except urllib.error.URLError as e:
+            sys.exit(f"pewter: can't reach {self.hs}: {e.reason}")
+
+    def upload(self, data, content_type, filename):
+        with self.raw("POST", "/_matrix/media/v3/upload", data, {"filename": filename}, content_type) as r:
+            return json.loads(r.read())["content_uri"]
+
+    def download(self, mxc):
+        """Authenticated media (spec v1.11): GET /_matrix/client/v1/media/download/{server}/{id}.
+        The legacy unauthenticated /_matrix/media/v3/download is off on Pewter."""
+        m = MXC.match(mxc)
+        if not m:
+            raise ValueError(f"not an mxc:// URI: {mxc}")
+        return self.raw("GET", f"/_matrix/client/v1/media/download/{q(m.group(1))}/{q(m.group(2))}")
 
     @property
     def user_id(self):
@@ -207,16 +254,236 @@ def room_defaults(admin, moderators):
     }
 
 
+MXC = re.compile(r"^mxc://([A-Za-z0-9.:\[\]-]+)/([A-Za-z0-9_-]+)$")
+MAX_UPLOAD = 25 * 1024 * 1024       # the server's max_request_size
+MEDIA = {"image": "m.image", "audio": "m.audio", "video": "m.video"}
 MXID = re.compile(r"(?<![\w@])@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?")
 SHORT = re.compile(r"(?<![\w@])@([a-z0-9._=/+-]+)(?![\w:-])")
 INBOX_MAX = 50
 
 
+def config() -> dict:
+    path = os.path.expanduser(os.environ.get("PEWTER_CONFIG") or "~/.config/pewter/cli.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"pewter: config {path}: {e}")
+
+
 def client() -> Matrix:
-    hs, tok = os.environ.get("PEWTER_HS"), os.environ.get("PEWTER_TOKEN")
+    conf = config()
+    hs = os.environ.get("PEWTER_HS") or conf.get("homeserver")
+    tok = os.environ.get("PEWTER_TOKEN")
+    tfile = os.environ.get("PEWTER_TOKEN_FILE") or conf.get("token_file")
+    if not tok and tfile:
+        try:
+            with open(os.path.expanduser(tfile)) as f:
+                tok = f.read().strip()
+        except OSError as e:
+            sys.exit(f"pewter: token file: {e}")
     if not hs or not tok:
-        sys.exit("pewter: set PEWTER_HS and PEWTER_TOKEN")
+        sys.exit("pewter: set PEWTER_HS and PEWTER_TOKEN (or PEWTER_TOKEN_FILE), or write ~/.config/pewter/cli.json")
+    if conf.get("admin"):
+        os.environ.setdefault("PEWTER_ADMIN", conf["admin"])
     return Matrix(hs, tok)
+
+
+# -- markdown -> Matrix HTML (org.matrix.custom.html), small and safe --------------------------
+# Everything from the text is HTML-escaped before any tag is added, so the text can't inject
+# markup. Maths follows MSC2191: data-mx-maths="TeX" with the raw TeX as the visible fallback.
+
+FENCE = re.compile(r"^\s*```\s*([\w+-]*)\s*$")
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+UL = re.compile(r"^\s*[-*+]\s+(.*)$")
+OL = re.compile(r"^\s*(\d{1,9})[.)]\s+(.*)$")
+QUOTE = re.compile(r"^\s*>\s?(.*)$")
+CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+MATH_INLINE = re.compile(r"(?<![\\$\w])\$([^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![\w$])")
+LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s()<>]+)\)")
+BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+ITALIC = re.compile(r"(?<![*\w])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![*\w])")
+
+
+def esc(s) -> str:
+    return html.escape(s, quote=True)
+
+
+def maths(tex, block=False) -> str:
+    tag = "div" if block else "span"
+    return f'<{tag} data-mx-maths="{esc(tex)}"><code>{esc(tex)}</code></{tag}>'
+
+
+def inline_md(text) -> str:
+    held = []
+
+    def hold(frag):
+        held.append(frag)
+        return f"\x00{len(held) - 1}\x00"
+    text = text.replace("\x00", "")
+    text = CODE_SPAN.sub(lambda m: hold(f"<code>{esc(m.group(2).strip() or m.group(2))}</code>"), text)
+    text = MATH_INLINE.sub(lambda m: hold(maths(m.group(1))), text)
+    text = LINK.sub(lambda m: hold(f'<a href="{esc(m.group(2))}">{inline_md(m.group(1))}</a>'), text)
+    out = esc(text)
+    out = BOLD.sub(r"<strong>\1</strong>", out)
+    out = ITALIC.sub(r"<em>\1</em>", out)
+    return re.sub("\x00(\\d+)\x00", lambda m: held[int(m.group(1))], out)
+
+
+def md_to_html(text) -> str:
+    """Paragraphs and line breaks, # headings, - and 1. lists, > quotes, ``` fences, `code`,
+    **bold**, *italic*, [text](http(s) url), $inline$ and $$block$$ maths."""
+    lines, out, i = text.replace("\r\n", "\n").split("\n"), [], 0
+    para = []
+
+    def flush():
+        if para:
+            out.append("<p>" + "<br>".join(inline_md(l) for l in para) + "</p>")
+            para.clear()
+    while i < len(lines):
+        line = lines[i]
+        if m := FENCE.match(line):
+            flush()
+            j = i + 1
+            while j < len(lines) and not FENCE.match(lines[j]):
+                j += 1
+            cls = f' class="language-{esc(m.group(1))}"' if m.group(1) else ""
+            out.append(f"<pre><code{cls}>" + esc("\n".join(lines[i + 1:j])) + "</code></pre>")
+            i = j + 1
+            continue
+        st = line.strip()
+        if st.startswith("$$"):
+            j, body = i, st[2:]
+            if body.endswith("$$") and len(body) >= 2:
+                tex = body[:-2]
+            else:
+                parts = [body]
+                j += 1
+                while j < len(lines) and not lines[j].strip().endswith("$$"):
+                    parts.append(lines[j])
+                    j += 1
+                if j < len(lines):
+                    parts.append(lines[j].strip()[:-2])
+                tex = "\n".join(parts)
+            flush()
+            out.append(maths(tex.strip(), block=True))
+            i = j + 1
+            continue
+        if not st:
+            flush()
+        elif m := HEADING.match(line):
+            flush()
+            n = len(m.group(1))
+            out.append(f"<h{n}>{inline_md(m.group(2))}</h{n}>")
+        elif QUOTE.match(line):
+            flush()
+            q = []
+            while i < len(lines) and (m := QUOTE.match(lines[i])):
+                q.append(m.group(1))
+                i += 1
+            out.append("<blockquote>" + md_to_html("\n".join(q)) + "</blockquote>")
+            continue
+        elif UL.match(line) or OL.match(line):
+            flush()
+            ordered = bool(OL.match(line))
+            pat, items = (OL if ordered else UL), []
+            start = OL.match(line).group(1) if ordered else None
+            while i < len(lines) and (m := pat.match(lines[i])):
+                items.append(m.group(m.lastindex))
+                i += 1
+            tag = "ol" if ordered else "ul"
+            attr = f' start="{int(start)}"' if ordered and int(start) != 1 else ""
+            out.append(f"<{tag}{attr}>" + "".join(f"<li>{inline_md(t)}</li>" for t in items) + f"</{tag}>")
+            continue
+        else:
+            para.append(line)
+        i += 1
+    flush()
+    return "".join(out)
+
+
+def with_html(content, text, plain=False) -> dict:
+    """Adds format + formatted_body (unless plain). body stays the original markdown."""
+    if not plain and text.strip():
+        content["format"] = "org.matrix.custom.html"
+        content["formatted_body"] = md_to_html(text)
+    return content
+
+
+def size_str(n) -> str:
+    if not isinstance(n, int) or n < 0:
+        return "? KB"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{round(n / 1024)} KB"
+    return f"{n / 1024 / 1024:.1f} MB"
+
+
+def media_line(c) -> str | None:
+    """[image: name.png 120 KB mxc://server/id] for media messages, else None."""
+    mt = c.get("msgtype")
+    if mt not in ("m.image", "m.audio", "m.video", "m.file") or not isinstance(c.get("url"), str):
+        return None
+    name = c.get("filename") or c.get("body") or "file"
+    info = c.get("info") if isinstance(c.get("info"), dict) else {}
+    extra = ""
+    if isinstance(info.get("w"), int) and isinstance(info.get("h"), int):
+        extra += f" {info['w']}x{info['h']}"
+    if isinstance(info.get("duration"), int):
+        extra += f" {info['duration'] / 1000:.1f}s"
+    return f"[{mt[2:]}: {clean(name)[:120]} {size_str(info.get('size'))}{extra} {clean(c['url'])}]"
+
+
+def image_size(data: bytes):
+    """(w, h) via Pillow if installed, else from PNG/GIF headers; None if unknown."""
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            return im.size
+    except Exception:
+        pass
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        return struct.unpack(">II", data[16:24])
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return struct.unpack("<HH", data[6:10])
+    return None
+
+
+def wav_duration_ms(path):
+    try:
+        import wave
+        with wave.open(path) as w:
+            return int(w.getnframes() * 1000 / w.getframerate())
+    except Exception:
+        return None
+
+
+def media_content(mx: Matrix, path: str, caption: str | None) -> dict:
+    size = os.path.getsize(path)
+    if size > MAX_UPLOAD:
+        sys.exit(f"pewter: {path} is {size_str(size)}; the server takes at most 25 MiB")
+    name = os.path.basename(path)
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    with open(path, "rb") as f:
+        data = f.read()
+    mxc = mx.upload(data, mime, name)
+    msgtype = MEDIA.get(mime.split("/")[0], "m.file")
+    info = {"mimetype": mime, "size": size}
+    if msgtype == "m.image" and (wh := image_size(data)):
+        info["w"], info["h"] = int(wh[0]), int(wh[1])
+    if msgtype == "m.audio" and mime in ("audio/x-wav", "audio/wav") and (d := wav_duration_ms(path)) is not None:
+        info["duration"] = d
+    # spec v1.10 media captions: body is the caption when there is one, filename the file's name
+    return {"msgtype": msgtype, "body": caption or name, "filename": name, "url": mxc, "info": info}
+
+
+def safe_name(name) -> str | None:
+    name = os.path.basename(clean(name or "").replace("\\", "/")).strip()
+    return name if name and name not in (".", "..") and not name.startswith(".") else None
 
 
 def mentions_for(mx: Matrix, room: str, text: str) -> dict:
@@ -246,7 +513,13 @@ def show(ev, out):
     if rel.get("rel_type") == "m.thread":
         head += f", in thread {rel.get('event_id')}"
     print(head, file=out)
-    print(clean(c.get("body", "")), file=out)
+    media = media_line(c)
+    if media:
+        print(media, file=out)
+        if c.get("body") and c.get("body") != (c.get("filename") or c.get("body")):
+            print(clean(c["body"]), file=out)
+    else:
+        print(clean(c.get("body", "")), file=out)
     print(file=out)
 
 
@@ -312,9 +585,15 @@ def main(argv=None, out=None):
     p = sub.add_parser("join"); p.add_argument("room")
     p = sub.add_parser("mkroom"); p.add_argument("name"); p.add_argument("--topic"); p.add_argument("--alias")
     p.add_argument("--invite", nargs="*", default=[])
-    p = sub.add_parser("read"); p.add_argument("room"); p.add_argument("--since"); p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("read"); p.add_argument("room"); p.add_argument("--limit", type=int)
+    g = p.add_mutually_exclusive_group(); g.add_argument("--since"); g.add_argument("--unread", action="store_true")
+    p = sub.add_parser("send"); p.add_argument("room"); p.add_argument("--file", required=True); p.add_argument("--caption")
+    p.add_argument("--plain", action="store_true")
+    p.add_argument("--thread")
+    p = sub.add_parser("fetch"); p.add_argument("mxc"); p.add_argument("-o", "--output")
     p = sub.add_parser("post"); p.add_argument("room"); p.add_argument("text"); p.add_argument("--thread")
-    p = sub.add_parser("dm"); p.add_argument("user"); p.add_argument("text")
+    p.add_argument("--plain", action="store_true", help="no HTML formatting (markdown/maths) alongside the body")
+    p = sub.add_parser("dm"); p.add_argument("user"); p.add_argument("text"); p.add_argument("--plain", action="store_true")
     p = sub.add_parser("react"); p.add_argument("room"); p.add_argument("event"); p.add_argument("key")
     p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--room")
     p = sub.add_parser("set"); p.add_argument("room"); p.add_argument("--wake"); p.add_argument("--follow", choices=("yes", "no"))
@@ -379,24 +658,61 @@ def main(argv=None, out=None):
             print(f"created {r}" + (f" #{a.alias}:{mx.server_name}" if a.alias else ""), file=out)
         elif a.cmd == "read":
             r = mx.resolve(a.room)
-            evs = after(mx, r, a.since, a.limit)
-            for e in evs:
-                if visible(e):
-                    show(e, out)
+            if a.unread:
+                marker = (mx.account_data("m.fully_read", r) or {}).get("event_id")
+                evs = after(mx, r, marker, a.limit or (INBOX_MAX if marker else 20))
+                shown = [e for e in evs if visible(e, mx.user_id)]
+            else:
+                evs = after(mx, r, a.since, a.limit or 20)
+                shown = [e for e in evs if visible(e)]
+            for e in shown:
+                show(e, out)
             if evs:
                 mx.read_markers(r, evs[-1]["event_id"])
-            else:
-                print("(nothing)", file=out)
+            if not shown:
+                print("(nothing unread)" if a.unread else "(nothing)", file=out)
         elif a.cmd == "post":
             r = mx.resolve(a.room)
             body = text(a.text)
-            content = {"msgtype": "m.text", "body": body, "m.mentions": mentions_for(mx, r, body)}
+            content = with_html({"msgtype": "m.text", "body": body, "m.mentions": mentions_for(mx, r, body)}, body, a.plain)
             if a.thread:
                 content["m.relates_to"] = {"rel_type": "m.thread", "event_id": a.thread, "is_falling_back": True,
                                            "m.in_reply_to": {"event_id": a.thread}}
             eid = mx.send(r, content)
-            mx.read_markers(r, eid)
+            # no read marker here: a message that arrived while I was writing stays unread
             print(f"posted {eid}", file=out)
+        elif a.cmd == "send":
+            r = mx.resolve(a.room)
+            if not os.path.isfile(a.file):
+                sys.exit(f"pewter: no such file: {a.file}")
+            caption = text(a.caption) if a.caption else None
+            content = media_content(mx, a.file, caption)
+            if caption:
+                with_html(content, caption, a.plain)
+            if a.thread:
+                content["m.relates_to"] = {"rel_type": "m.thread", "event_id": a.thread, "is_falling_back": True,
+                                           "m.in_reply_to": {"event_id": a.thread}}
+            eid = mx.send(r, content)
+            print(f"sent {eid} {media_line(content)}", file=out)
+        elif a.cmd == "fetch":
+            try:
+                resp = mx.download(a.mxc)
+            except ValueError as e:
+                sys.exit(f"pewter: {e}")
+            with resp:
+                if a.output:
+                    dest = os.path.expanduser(a.output)
+                    if os.path.isdir(dest):
+                        dest = os.path.join(dest, safe_name(resp.headers.get_filename()) or MXC.match(a.mxc).group(2))
+                else:
+                    dest = safe_name(resp.headers.get_filename()) or MXC.match(a.mxc).group(2)
+                part, n = dest + ".part", 0
+                with open(part, "wb") as f:
+                    while chunk := resp.read(1 << 16):
+                        f.write(chunk)
+                        n += len(chunk)
+                os.replace(part, dest)
+            print(f"saved {dest} ({size_str(n)}, {resp.headers.get_content_type()})", file=out)
         elif a.cmd == "dm":
             user = user_ref(mx, a.user)
             direct = direct_rooms(mx)
@@ -407,7 +723,7 @@ def main(argv=None, out=None):
                 direct.setdefault(user, []).append(room)
                 mx.set_account_data("m.direct", direct)
             body = text(a.text)
-            eid = mx.send(room, {"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [user]}})
+            eid = mx.send(room, with_html({"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [user]}}, body, a.plain))
             print(f"sent {eid} to {user} in {room}", file=out)
         elif a.cmd == "react":
             r = mx.resolve(a.room)
