@@ -150,6 +150,8 @@ class PewterWebTests(unittest.TestCase):
         for ev_type, level in expected["events"].items():
             self.assertIn(f"'{ev_type}': {level}", init_js)
         self.assertIn("notifications: { room: 50 }", init_js)
+        self.assertIn("fetchAuthenticatedBlobUrl", init_js)
+        self.assertIn("syncSwSession", init_js)
 
 
 if __name__ == "__main__":

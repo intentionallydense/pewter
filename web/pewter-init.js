@@ -19,6 +19,60 @@
   window.global = window.global || window;
 
   var activeUserId = null;
+  var activeAccessToken = null;
+  var mediaBlobCache = new Map();
+  var mediaInflight = new Map();
+  var MAX_MEDIA_BLOBS = 128;
+
+  function storedAccessToken() {
+    if (activeAccessToken) return activeAccessToken;
+    try {
+      var tok = window.localStorage.getItem('cinny_access_token');
+      if (tok) return tok;
+    } catch (_e) {
+      // ignore storage errors
+    }
+    return null;
+  }
+
+  function storedBaseUrl() {
+    try {
+      var base = window.localStorage.getItem('cinny_hs_base_url');
+      if (base) return base;
+    } catch (_e) {
+      // ignore storage errors
+    }
+    return window.location.origin;
+  }
+
+  function syncSwSession(explicitToken) {
+    try {
+      if (
+        !('serviceWorker' in navigator) ||
+        !navigator.serviceWorker ||
+        !navigator.serviceWorker.controller
+      ) {
+        return;
+      }
+      var tok = explicitToken || storedAccessToken();
+      var base = storedBaseUrl();
+      if (tok && base) {
+        navigator.serviceWorker.controller.postMessage({
+          type: 'setSession',
+          accessToken: tok,
+          baseUrl: base,
+        });
+      }
+    } catch (_e) {
+      // ignore SW postMessage errors
+    }
+  }
+
+  if ('serviceWorker' in navigator && navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      syncSwSession();
+    });
+  }
 
   function serverFromMxid(mxid) {
     if (typeof mxid !== 'string') return null;
@@ -476,6 +530,13 @@
                 if (data && typeof data.user_id === 'string') {
                   activeUserId = data.user_id;
                 }
+                if (data && typeof data.access_token === 'string') {
+                  activeAccessToken = data.access_token;
+                  syncSwSession(data.access_token);
+                  setTimeout(function () {
+                    syncSwSession(data.access_token);
+                  }, 250);
+                }
               })
               .catch(function () {});
           }
@@ -484,6 +545,99 @@
       return p;
     };
   }
+
+  /* Authenticated Matrix v1.11 media rescue:
+   * Upstream Cinny relies solely on /sw.js to attach `Authorization: Bearer` to `<img>`
+   * thumbnails/avatars, and does not post `setSession` on SPA login or survive Shift+Reload /
+   * private windows without an active ServiceWorker controller. Because pewter-init.js runs
+   * in <head> before React mounts #root, a window capture-phase `error` listener intercepts
+   * any unauthenticated 401/403 media failure *before* Cinny's `onError` unmounts the avatar
+   * into a permanent fallback silhouette, fetches the authenticated blob once (cached across
+   * repeated avatars), and swaps `el.src` seamlessly. */
+  function isSameHomeserverMediaUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string' || rawUrl.slice(0, 5) === 'blob:') return false;
+    try {
+      var parsed = new URL(rawUrl, window.location.origin);
+      var base = new URL(storedBaseUrl(), window.location.origin);
+      if (parsed.origin !== base.origin) return false;
+      return (
+        parsed.pathname.indexOf('/_matrix/client/v1/media/thumbnail/') === 0 ||
+        parsed.pathname.indexOf('/_matrix/client/v1/media/download/') === 0
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function fetchAuthenticatedBlobUrl(url, token) {
+    if (mediaBlobCache.has(url)) {
+      var hit = mediaBlobCache.get(url);
+      mediaBlobCache.delete(url);
+      mediaBlobCache.set(url, hit);
+      return Promise.resolve(hit);
+    }
+    if (mediaInflight.has(url)) {
+      return mediaInflight.get(url);
+    }
+    var fetchFn = origFetch || window.fetch;
+    var p = fetchFn
+      .call(window, url, { headers: { Authorization: 'Bearer ' + token } })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error('media status ' + (res && res.status));
+        return res.blob();
+      })
+      .then(function (blob) {
+        var blobUrl = URL.createObjectURL(blob);
+        if (mediaBlobCache.size >= MAX_MEDIA_BLOBS) {
+          var oldestKey = mediaBlobCache.keys().next().value;
+          var oldestBlob = mediaBlobCache.get(oldestKey);
+          mediaBlobCache.delete(oldestKey);
+          try {
+            URL.revokeObjectURL(oldestBlob);
+          } catch (_e) {}
+        }
+        mediaBlobCache.set(url, blobUrl);
+        mediaInflight.delete(url);
+        return blobUrl;
+      })
+      .catch(function (err) {
+        mediaInflight.delete(url);
+        throw err;
+      });
+    mediaInflight.set(url, p);
+    return p;
+  }
+
+  window.addEventListener(
+    'error',
+    function (ev) {
+      var el = ev && ev.target;
+      if (!el || !el.tagName) return;
+      var tag = el.tagName;
+      if (tag !== 'IMG' && tag !== 'AUDIO' && tag !== 'VIDEO') return;
+      if (el.dataset && el.dataset.pewterAuthRetried === '1') return;
+      var src = el.currentSrc || el.getAttribute('src') || '';
+      if (!isSameHomeserverMediaUrl(src)) return;
+      var tok = storedAccessToken();
+      if (!tok) return;
+
+      if (el.dataset) el.dataset.pewterAuthRetried = '1';
+      ev.stopImmediatePropagation();
+      ev.stopPropagation();
+
+      syncSwSession(tok);
+      fetchAuthenticatedBlobUrl(src, tok)
+        .then(function (blobUrl) {
+          el.setAttribute('src', blobUrl);
+        })
+        .catch(function () {
+          try {
+            el.dispatchEvent(new Event('error'));
+          } catch (_e) {}
+        });
+    },
+    true
+  );
 
   function applyPewterBranding() {
     if (document.title && document.title.indexOf('Cinny') !== -1) {
