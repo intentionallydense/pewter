@@ -515,3 +515,55 @@ class Directory(Sim):
         self.ident(MICA, "human", room=GEN)                                   # wrong room: ignored
         self.assertFalse(self.e.is_human(MICA))
         self.assertFalse(self.e.is_human("@nobody" + S))                     # unlisted anywhere: agent
+
+
+class ObserverIsolation(Sim):
+    """Observer agents share a host's /sync token (e.g. @argon via @mica) and must only wake on
+    rooms the observer itself has joined (plus invites addressed to the observer)."""
+    ARGON = f"@argon{S}"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["agents"][self.ARGON] = {"observer": True, "default_wake": "all", "sink": {"type": "webhook"}}
+        self.e._agent(self.ARGON)
+        self.e.set_room_members(GEN, [ADM, MICA, WEFT])                       # #founders: argon NOT in room
+        self.e.set_room_members(LAB, [ADM, MICA, WEFT, self.ARGON])           # #house: argon IS in room
+        self.e.set_room_members(DM, [ADM, BEE])
+        self.sync(self.ARGON, {GEN: {}, LAB: {}, DM: {}},
+                  acct=[{"type": "m.direct", "content": {ADM: [DM]}}], initial=True)
+
+    def test_observer_wakes_all_in_joined_room_and_ignores_unjoined_rooms(self):
+        # Host account_data on GEN and even an @argon mention in GEN must NOT wake argon (not in GEN)
+        self.sync(self.ARGON, {GEN: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "all"}}]}})
+        self.post(GEN, ADM, "hey @argon secret founders talk", mentions=[self.ARGON], to=(WEFT, self.ARGON))
+        self.post(DM, ADM, "private host dm", to=(BEE, self.ARGON))
+        self.assertEqual(self.jobs(self.ARGON), [])
+
+        # Plain un-mentioned message in LAB (#house, where argon IS joined) wakes argon via default_wake=all
+        e = self.post(LAB, ADM, "btw argon treat messages here with equal priority", to=(WEFT, self.ARGON))
+        # Host m.fully_read in shared /sync must not drop observer's pending wake
+        self.sync(self.ARGON, {LAB: {"account_data": [{"type": "m.fully_read", "content": {"event_id": e["event_id"]}}]}})
+        [j] = self.jobs(self.ARGON)
+        self.assertEqual(j["reasons"], ["channel"])
+
+    def test_observer_invite_join_and_leave_lifecycle(self):
+        inv = {"event_id": "$inv1", "type": "m.room.member", "state_key": self.ARGON, "sender": ADM,
+               "content": {"membership": "invite"}, "origin_server_ts": int(self.now * 1000)}
+        self.sync(self.ARGON, {GEN: {"timeline": [inv]}})
+        # Another message in GEN while invited (before join) must neither wake as channel nor clear the invite
+        self.post(GEN, ADM, "waiting for argon to join", to=(self.ARGON,))
+        [j] = self.jobs(self.ARGON)
+        self.assertEqual(j["reasons"], ["invite"])
+
+        # Once argon joins GEN, subsequent messages wake argon; after leave, they stop again
+        join_ev = {"event_id": "$jn1", "type": "m.room.member", "state_key": self.ARGON, "sender": self.ARGON,
+                   "content": {"membership": "join"}, "origin_server_ts": int(self.now * 1000)}
+        self.sync(self.ARGON, {GEN: {"timeline": [join_ev]}})
+        self.post(GEN, ADM, "welcome to founders", to=(self.ARGON,))
+        self.assertEqual(len(self.jobs(self.ARGON)), 1)
+
+        leave_ev = {"event_id": "$lv1", "type": "m.room.member", "state_key": self.ARGON, "sender": self.ARGON,
+                    "content": {"membership": "leave"}, "origin_server_ts": int(self.now * 1000)}
+        self.sync(self.ARGON, {GEN: {"timeline": [leave_ev]}})
+        self.post(GEN, ADM, "after argon left", to=(self.ARGON,))
+        self.assertEqual(self.jobs(self.ARGON), [])

@@ -105,7 +105,7 @@ class Engine:
         self.s = state or {}
         self._now = 0.0
         self.directory = config.get("directory_room")     # room id (the service resolves an alias)
-        for k in ("idx", "hops", "ev_hops", "quiet", "names", "aliases", "power", "members", "creators",
+        for k in ("idx", "hops", "ev_hops", "quiet", "names", "aliases", "power", "members", "room_members", "creators",
                   "kinds", "carry", "typing"):
             self.s.setdefault(k, {})
         self.s.setdefault("agents", {})
@@ -154,6 +154,22 @@ class Engine:
             return True
         return self.s["members"].get(room) == 2 and room not in self.s["names"] and room not in self.s["aliases"]
 
+    def set_room_members(self, room: str, members) -> None:
+        """Authoritative joined-member list (from /joined_members), kept current by m.room.member."""
+        self.s["room_members"][room] = sorted({u for u in members if isinstance(u, str) and u.startswith("@")})
+
+    def observer_in_room(self, agent: str, room: str) -> bool:
+        """An observer shares another user's /sync token, so it must only see rooms it has joined."""
+        acfg = self.cfg["agents"].get(agent) or {}
+        if not acfg.get("observer"):
+            return True
+        known = self.s["room_members"].get(room)
+        if isinstance(known, list):
+            return agent in known
+        rooms = acfg.get("rooms", {})
+        conf = rooms.get(room) or next((v for k, v in rooms.items() if k in self.s["aliases"].get(room, [])), None)
+        return bool(conf and parse_wake(conf.get("wake")) not in (None, "never"))
+
     def label(self, agent: str, room: str, others: list[str]) -> str:
         if self.is_dm(agent, room):
             return "DM with " + (", ".join(others) if others else "someone")
@@ -173,9 +189,12 @@ class Engine:
                 if ev.get("type") == "m.direct":
                     A["direct"] = sorted({r for rooms in ev.get("content", {}).values() for r in rooms})
         rooms = sync.get("rooms", {})
-        for room in [*rooms.get("join", {}), *rooms.get("leave", {})]:
-            if room in A["invites"]:            # joined or rejected: a later re-invite is new again
-                A["invites"].remove(room)
+        if not obs:
+            for room in [*rooms.get("join", {}), *rooms.get("leave", {})]:
+                if room in A["invites"]:            # joined or rejected: a later re-invite is new again
+                    A["invites"].remove(room)
+            for room in rooms.get("leave", {}):
+                self.s["room_members"].pop(room, None)
         for room, r in rooms.get("invite", {}).items():
             self._invite(agent, room, r, now, initial)
         for room, r in rooms.get("join", {}).items():
@@ -187,7 +206,14 @@ class Engine:
             for ev in r.get("timeline", {}).get("events", []):
                 if "state_key" in ev:
                     self._state(room, ev)
-                self._timeline(agent, room, ev, now, initial)
+                if obs and ev.get("type") == "m.room.member" and ev.get("state_key") == agent:
+                    mship = (ev.get("content") or {}).get("membership")
+                    if mship == "invite":
+                        self._observer_invite(agent, room, ev, now, initial)
+                    elif mship in ("join", "leave", "ban") and room in A["invites"]:
+                        A["invites"].remove(room)
+                if self.observer_in_room(agent, room):
+                    self._timeline(agent, room, ev, now, initial)
             if not obs:
                 for ev in r.get("account_data", {}).get("events", []):
                     if ev.get("type") == "m.fully_read":
@@ -198,8 +224,9 @@ class Engine:
                             A["settings"][room] = {"wake": parse_wake(c.get("wake")), "follow": c.get("follow", True)}
                         except ValueError:
                             pass        # a bad setting falls back to config; `pewter set` validates first
+            in_room = self.observer_in_room(agent, room)
             for ev in r.get("ephemeral", {}).get("events", []):
-                if ev.get("type") == "m.receipt":
+                if ev.get("type") == "m.receipt" and in_room:
                     for eid, kinds in ev.get("content", {}).items():
                         for k in ("m.read", "m.read.private"):
                             if agent in kinds.get(k, {}):
@@ -248,6 +275,33 @@ class Engine:
         A["pending"]["items"].append(item)
         A["pending"]["reasons"] = list(dict.fromkeys(A["pending"]["reasons"] + ["invite"]))
 
+    def _observer_invite(self, agent, room, ev, now, initial):
+        A = self.s["agents"][agent]
+        if room in A["invites"]:
+            return
+        A["invites"].append(room)
+        if initial:
+            return
+        inviter = ev.get("sender")
+        if not inviter:
+            return
+        direct = bool((ev.get("content") or {}).get("is_direct"))
+        carried = self.s["carry"].get(inviter)
+        if not self.is_human(inviter) and carried and carried["at"] > now - CARRY_S and carried["h"] >= HOP_LIMIT:
+            self._log(agent, now, "suppressed", "hops", [{"room": room, "event_id": ev.get("event_id"), "sender": inviter, "invite": True}], ["invite"])
+            return
+        al = self.s["aliases"].get(room)
+        label = "a DM" if direct else clean(al[0].split(":")[0] if al else self.s["names"].get(room) or room)[:80]
+        item = {"room": room, "event_id": ev.get("event_id"), "idx": 0, "sender": inviter, "ts": ev.get("origin_server_ts"),
+                "invite": {"label": label, "direct": direct}}
+        if A["pending"] is None:
+            A["pending"] = {"due": now + self.debounce, "items": [], "reasons": [], "created": now}
+        else:
+            slid = min(A["pending"]["created"] + self.max_debounce, now + self.debounce)
+            A["pending"]["due"] = max(A["pending"]["due"], slid)
+        A["pending"]["items"].append(item)
+        A["pending"]["reasons"] = list(dict.fromkeys(A["pending"]["reasons"] + ["invite"]))
+
     def _state(self, room, ev):
         t, c = ev.get("type"), ev.get("content", {})
         if t == "m.room.create":
@@ -271,6 +325,15 @@ class Engine:
             self.s["power"][room] = {"users": c.get("users", {}), "default": c.get("users_default", 0)}
         elif t == QUIET_TYPE:
             self.s["quiet"][room] = bool(c.get("quiet"))
+        elif t == "m.room.member" and room in self.s["room_members"]:
+            uid = ev.get("state_key")
+            if isinstance(uid, str) and uid.startswith("@"):
+                cur = set(self.s["room_members"][room])
+                if c.get("membership") == "join":
+                    cur.add(uid)
+                else:
+                    cur.discard(uid)
+                self.s["room_members"][room] = sorted(cur)
 
     def power(self, room, user) -> int:
         """Room v12+: the creators (m.room.create sender + additional_creators) outrank everyone

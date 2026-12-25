@@ -71,13 +71,26 @@ class Waker:
 
     def sync_loop(self, agent: str, timeout_ms: int = 30000):
         mx, backoff = self.clients[agent], 1
+        obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
         while not self.stopping.is_set():
             try:
                 since = self.engine.s["agents"][agent]["since"]
                 resp = mx.sync(since, timeout_ms, SYNC_FILTER)
                 if self.stopping.is_set():
                     break
+                joined_sets: dict[str, list[str]] = {}
+                if obs:
+                    with self.lock:
+                        need = [r for r in (resp.get("rooms", {}).get("join") or {})
+                                if r not in self.engine.s["room_members"]]
+                    for r in need:
+                        try:
+                            joined_sets[r] = list(mx.joined_members(r).keys())
+                        except (MatrixError, OSError, ValueError) as e:
+                            print(f"waker: joined_members {r} for {agent}: {e}", file=sys.stderr, flush=True)
                 with self.lock:
+                    for r, members in joined_sets.items():
+                        self.engine.set_room_members(r, members)
                     self.engine.ingest(agent, resp, self.clock())
                     self.save()
                 backoff = 1
@@ -102,7 +115,8 @@ class Waker:
                     if self.engine.defer_busy(agent, self.clock()):
                         dirty = True
                         continue
-            mx = self.clients.get(agent)
+            obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
+            mx = None if obs else self.clients.get(agent)
             if mx is not None:
                 for r in rooms:
                     try:

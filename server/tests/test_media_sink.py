@@ -305,6 +305,77 @@ class WebhookSinkTest(Live):
             srv.shutdown()
             srv.server_close()
 
+    def test_observer_webhook_membership_and_host_read_isolation(self):
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                received.append(json.loads(raw.decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            argon, _ = self.F.user("argon")
+            founders = self.F.create(self.adm, "Founders", "founders", invite=[self.mica, self.weft])
+            house = self.F.create(self.adm, "House", "house", invite=[self.mica, self.weft, argon])
+            dm = self.F.create(self.adm, invite=[self.mica], is_direct=True)
+            for r in (founders, house, dm):
+                self.F.join(r, self.mica)
+            self.F.join(founders, self.weft)
+            self.F.join(house, self.weft)
+            self.F.join(house, argon)
+            self.F.set_acct(self.mica, founders, "net.intentiondense.pewter.wake", {"wake": "all", "follow": True})
+
+            cfg = {
+                "homeserver": self.url,
+                "state_file": str(Path(self.tmp.name) / "obs-state.json"),
+                "humans": [self.adm],
+                "debounce_s": 0.35,
+                "agents": {
+                    argon: {
+                        "token_env": "T_MICA",
+                        "observer": True,
+                        "sink": {"type": "webhook", "url": f"http://127.0.0.1:{port}/hook", "token": "crsr_obs"},
+                        "default_wake": "all",
+                    }
+                },
+            }
+            with mock.patch.dict(os.environ, {"T_MICA": self.tmica}):
+                w = Waker(cfg, out=io.StringIO())
+            wt = threading.Thread(target=w.run, kwargs={"tick_s": 0.05, "timeout_ms": 400}, daemon=True)
+            wt.start()
+            try:
+                time.sleep(0.7)
+                # Room argon is NOT in (#founders, DM) must NEVER fire webhook even with default_wake=all or @argon mention
+                self.F.say(founders, self.adm, "founders talk @argon", **{"m.mentions": {"user_ids": [argon]}})
+                self.F.say(dm, self.adm, "private dm with mica")
+                time.sleep(0.8)
+                self.assertEqual(received, [])
+
+                # Room argon IS in (#house) fires on plain messages, AND mica reading #house mid-debounce must NOT drop it!
+                self.F.say(house, self.adm, "btw argon you are an equal here")
+                time.sleep(0.1)
+                self.cli(self.tmica, "read", house, "--unread")
+                end = time.monotonic() + 4.0
+                while time.monotonic() < end and len(received) < 1:
+                    time.sleep(0.05)
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0], {"source": "pewter", "event": "channel", "events": ["channel"], "agent": argon})
+            finally:
+                w.stop()
+                wt.join(5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 class Media(Live):
     def png(self, name="dot.png"):
