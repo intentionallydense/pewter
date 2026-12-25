@@ -1,0 +1,430 @@
+"""The wake rules (Mica's review, 12-25), as a pure engine: sync responses go in, wake jobs come
+out. No network and no clock of its own, so the tests can drive it event by event.
+
+Per agent, per room, a setting `wake` = mentions | all | digest:<N>m | never, and `follow`
+(follow only matters to `pewter inbox`; the waker ignores it). Where the setting comes from,
+narrowest first:
+  1. the agent's own room account data, type `net.intentiondense.pewter.wake`
+     ({"wake": "all", "follow": true}); `pewter set ROOM --wake all` writes it
+  2. the waker config: agents.<mxid>.rooms.<room id or alias>
+  3. the waker config: agents.<mxid>.default_wake (default "mentions")
+In a DM every message counts as addressed to you, so "mentions" there means everything.
+
+Guards:
+  - debounce: the first message opens a wake that is due DEBOUNCE s later; anything arriving
+    before it is delivered joins it.
+  - rate: at most RATE_N delivered wakes per agent per RATE_WINDOW s; the rest are held back
+    (counted, and the next wake says so). The messages are not lost: `pewter inbox` shows them.
+  - hops: a message by an agent carries hops = 1 + the larger of: the hops of the previous message
+    in the same room and thread, and the hops of the last message that woke that agent anywhere
+    (CARRY_S, so a chain moving between rooms or into DMs keeps counting; Mica #529 Q5). A
+    human's message has 0, so a human landing resets the chain, and a human waking an agent
+    resets its carry. Agent messages with hops >= HOP_LIMIT wake no agent.
+  - who is human: the `kind` in the #directory room's net.intentiondense.pewter.identity state
+    (written only by @pewter-identity at power 60; config `directory_room`), else the config's
+    `humans` list (bootstrap fallback). Anyone else counts as an agent. (Mica #529 Q4.)
+  - @room wakes agents only when the sender is human.
+  - invites: an invite the agent hasn't seen yet (sync rooms.invite) gives a debounced,
+    pointer-only "[pewter] invited to ..." wake naming the `pewter join` command. Invites already
+    pending at the first sync don't wake (`pewter inbox` lists them).
+  - events more than STALE_S old when the waker first sees them never wake (letters import,
+    backfill, the waker restarting after an outage).
+  - edits, reactions, redactions and m.notice messages never wake. A quiet room (state event
+    `net.intentiondense.pewter.quiet` {"quiet": true}, sent by a moderator) wakes nobody.
+  - read markers: a wake whose messages the agent has read (m.fully_read or a receipt) before
+    delivery is dropped, and nothing at or before the read marker ever wakes.
+
+The wake text is pointer-only: room, who, how many, the last event id. Never message bodies, so
+whatever the sink is (a T3 thread, a ligand session) can't be steered by what someone wrote."""
+from __future__ import annotations
+
+import re
+import unicodedata
+
+SETTINGS_TYPE = "net.intentiondense.pewter.wake"
+QUIET_TYPE = "net.intentiondense.pewter.quiet"
+RATE_N, RATE_WINDOW = 6, 600
+HOP_LIMIT = 3
+CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
+DEBOUNCE = 4.0
+STALE_S = 3600          # older events never wake: backfill, imports with original timestamps, a waker back from a long outage
+KEEP_EVENTS = 5000
+CREATOR_PL = 1000       # room v12+: creators outrank every power level (they aren't in `users`)
+LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}
+IDENTITY_TYPE = "net.intentiondense.pewter.identity"
+WAKE = re.compile(r"^(mentions|all|never|digest:(\d{1,4})m)$")
+LIGAND = re.compile(r"(?<![\w@/.])@ligand:([A-Za-z0-9][\w.-]{0,63})")
+# bidi controls, zero-width/format characters, Unicode Tags (U+E0000-E007F: invisible ASCII
+# "smuggling") and the Hangul fillers that render blank (Mica #529 item 5)
+INVISIBLE = dict.fromkeys([*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200B, 0x200E, 0x200F,
+                           0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF, 0x061C, 0x00AD,
+                           *range(0xE0000, 0xE0080), 0x3164, 0xFFA0])
+MODERATOR_PL = 50
+
+
+def clean(s: str) -> str:
+    """Bidi controls and invisibles out of anything we echo into a wake (room names are set by
+    room members). Mica's review, item 5."""
+    return unicodedata.normalize("NFC", str(s)).translate(INVISIBLE)
+
+
+def parse_wake(value) -> str | None:
+    if value in (None, "", "default"):
+        return None
+    m = WAKE.match(str(value))
+    if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 1440):
+        raise ValueError("wake must be mentions, all, digest:<N>m (N 1..1440) or never")
+    return m.group(1)
+
+
+def ligand_spawn_allowed(power_level: int) -> bool:
+    """A future `@ligand:<project>` wake starts a ligand session (spends money, runs code): only
+    moderators and the admin (power level >= 50) may trigger it (Mica's review, item 11). The
+    waker records the verdict on each wake; the ligand sink, when it exists, enforces it."""
+    return power_level >= MODERATOR_PL
+
+
+def localpart(mxid: str) -> str:
+    return mxid[1:].split(":", 1)[0]
+
+
+class Engine:
+    def __init__(self, config: dict, state: dict | None = None):
+        self.cfg = config
+        self.humans = set(config.get("humans", []))
+        self.debounce = float(config.get("debounce_s", DEBOUNCE))
+        self.stale = float(config.get("stale_s", STALE_S))
+        self.s = state or {}
+        self._now = 0.0
+        self.directory = config.get("directory_room")     # room id (the service resolves an alias)
+        for k in ("idx", "hops", "ev_hops", "quiet", "names", "aliases", "power", "members", "creators",
+                  "kinds", "carry"):
+            self.s.setdefault(k, {})
+        self.s.setdefault("agents", {})
+        for a in config["agents"]:
+            self._agent(a)
+
+    def _agent(self, a: str) -> dict:
+        A = self.s["agents"].setdefault(a, {"since": None, "read": {}, "woken": {}, "settings": {}, "direct": [],
+                                               "pending": None, "digest": None, "delivered": [], "held": 0, "log": [],
+                                               "invites": []})
+        A.setdefault("invites", [])     # state files from before invites were handled
+        return A
+
+    # -- settings -------------------------------------------------------------------
+
+    def setting(self, agent: str, room: str) -> str:
+        own = self.s["agents"][agent]["settings"].get(room, {}).get("wake")
+        if own:
+            return own
+        rooms = self.cfg["agents"][agent].get("rooms", {})
+        conf = rooms.get(room) or next((v for k, v in rooms.items() if k in self.s["aliases"].get(room, [])), None)
+        if conf and conf.get("wake"):
+            return parse_wake(conf["wake"])
+        return parse_wake(self.cfg["agents"][agent].get("default_wake", "mentions")) or "mentions"
+
+    def is_human(self, user: str) -> bool:
+        kind = self.s["kinds"].get(user)
+        if kind is not None:
+            return kind == "human"
+        return user in self.humans
+
+    def is_dm(self, agent: str, room: str) -> bool:
+        if room in self.s["agents"][agent]["direct"]:
+            return True
+        return self.s["members"].get(room) == 2 and room not in self.s["names"] and room not in self.s["aliases"]
+
+    def label(self, agent: str, room: str, others: list[str]) -> str:
+        if self.is_dm(agent, room):
+            return "DM with " + (", ".join(others) if others else "someone")
+        al = self.s["aliases"].get(room)
+        return clean(al[0].split(":")[0] if al else self.s["names"].get(room) or room)[:80]
+
+    # -- ingest -----------------------------------------------------------------------
+
+    def ingest(self, agent: str, sync: dict, now: float) -> None:
+        """One /sync response for one agent. The first sync (no since token yet) only learns where
+        things stand: history never wakes anyone."""
+        A = self._agent(agent)
+        initial = A["since"] is None
+        for ev in sync.get("account_data", {}).get("events", []):
+            if ev.get("type") == "m.direct":
+                A["direct"] = sorted({r for rooms in ev.get("content", {}).values() for r in rooms})
+        rooms = sync.get("rooms", {})
+        for room in [*rooms.get("join", {}), *rooms.get("leave", {})]:
+            if room in A["invites"]:            # joined or rejected: a later re-invite is new again
+                A["invites"].remove(room)
+        for room, r in rooms.get("invite", {}).items():
+            self._invite(agent, room, r, now, initial)
+        for room, r in rooms.get("join", {}).items():
+            summ = r.get("summary", {})
+            if "m.joined_member_count" in summ:
+                self.s["members"][room] = summ["m.joined_member_count"]
+            for ev in r.get("state", {}).get("events", []):
+                self._state(room, ev)
+            for ev in r.get("timeline", {}).get("events", []):
+                if "state_key" in ev:
+                    self._state(room, ev)
+                self._timeline(agent, room, ev, now, initial)
+            for ev in r.get("account_data", {}).get("events", []):
+                if ev.get("type") == "m.fully_read":
+                    self._read(agent, room, ev["content"].get("event_id"))
+                elif ev.get("type") == SETTINGS_TYPE:
+                    c = ev.get("content", {})
+                    try:
+                        A["settings"][room] = {"wake": parse_wake(c.get("wake")), "follow": c.get("follow", True)}
+                    except ValueError:
+                        pass        # a bad setting falls back to config; `pewter set` validates first
+            for ev in r.get("ephemeral", {}).get("events", []):
+                if ev.get("type") == "m.receipt":
+                    for eid, kinds in ev.get("content", {}).items():
+                        for k in ("m.read", "m.read.private"):
+                            if agent in kinds.get(k, {}):
+                                self._read(agent, room, eid)
+        A["since"] = sync.get("next_batch", A["since"])
+        self._prune()
+
+    def _invite(self, agent, room, r, now, initial):
+        A = self.s["agents"][agent]
+        if room in A["invites"]:
+            return
+        A["invites"].append(room)
+        if initial:
+            return
+        inviter, direct, name, alias = None, False, None, None
+        for ev in r.get("invite_state", {}).get("events", []):
+            t, c = ev.get("type"), ev.get("content", {})
+            if t == "m.room.member" and ev.get("state_key") == agent and c.get("membership") == "invite":
+                inviter, direct = ev.get("sender"), bool(c.get("is_direct"))
+            elif t == "m.room.name":
+                name = c.get("name")
+            elif t == "m.room.canonical_alias":
+                alias = c.get("alias")
+        if inviter is None:
+            return
+        carried = self.s["carry"].get(inviter)    # Mica #532: an agent deep in a hop chain can't wake others by inviting
+        if not self.is_human(inviter) and carried and carried["at"] > now - CARRY_S and carried["h"] >= HOP_LIMIT:
+            self._log(agent, now, "suppressed", "hops", [{"room": room, "event_id": None, "sender": inviter, "invite": True}], ["invite"])
+            return      # still listed by `pewter inbox` (sync rooms.invite); only the wake is suppressed
+        label = "a DM" if direct else clean((alias or "").split(":")[0] or name or room)[:80]
+        item = {"room": room, "event_id": None, "idx": 0, "sender": inviter, "ts": None,
+                "invite": {"label": label, "direct": direct}}
+        if A["pending"] is None:
+            A["pending"] = {"due": now + self.debounce, "items": [], "reasons": [], "created": now}
+        A["pending"]["items"].append(item)
+        A["pending"]["reasons"] = list(dict.fromkeys(A["pending"]["reasons"] + ["invite"]))
+
+    def _state(self, room, ev):
+        t, c = ev.get("type"), ev.get("content", {})
+        if t == "m.room.create":
+            version = str(c.get("room_version", "1"))
+            if version not in LEGACY_ROOM_VERSIONS and ev.get("sender"):
+                extra = [u for u in c.get("additional_creators") or [] if isinstance(u, str)]
+                self.s["creators"][room] = list(dict.fromkeys([ev["sender"], *extra]))
+            else:
+                self.s["creators"].pop(room, None)
+        elif t == IDENTITY_TYPE and room == self.directory and ev.get("state_key", "").startswith("@"):
+            kind = c.get("kind")
+            if kind in ("human", "agent"):
+                self.s["kinds"][ev["state_key"]] = kind
+            else:
+                self.s["kinds"].pop(ev["state_key"], None)
+        elif t == "m.room.name":
+            self.s["names"][room] = clean(c.get("name", ""))
+        elif t == "m.room.canonical_alias" and c.get("alias"):
+            self.s["aliases"][room] = [c["alias"], *c.get("alt_aliases", [])]
+        elif t == "m.room.power_levels":
+            self.s["power"][room] = {"users": c.get("users", {}), "default": c.get("users_default", 0)}
+        elif t == QUIET_TYPE:
+            self.s["quiet"][room] = bool(c.get("quiet"))
+
+    def power(self, room, user) -> int:
+        """Room v12+: the creators (m.room.create sender + additional_creators) outrank everyone
+        and are not listed in m.room.power_levels (Mica #529 item 1)."""
+        if user in self.s["creators"].get(room, ()):
+            return CREATOR_PL
+        p = self.s["power"].get(room, {})
+        return int(p.get("users", {}).get(user, p.get("default", 0)))
+
+    def _index(self, room, eid) -> int:
+        r = self.s["idx"].setdefault(room, {"next": 1, "events": {}})
+        if eid not in r["events"]:
+            r["events"][eid] = r["next"]
+            r["next"] += 1
+        return r["events"][eid]
+
+    def _read(self, agent, room, eid):
+        i = self.s["idx"].get(room, {}).get("events", {}).get(eid)
+        if i is None:
+            return      # older than anything we've seen: nothing of ours to drop
+        A = self.s["agents"][agent]
+        A["read"][room] = max(A["read"].get(room, 0), i)
+        A["woken"][room] = max(A["woken"].get(room, 0), i)
+
+    def _hops(self, room, ev) -> int:
+        """Memoised per event, so every agent's sync of the same event agrees."""
+        eid = ev["event_id"]
+        if eid in self.s["ev_hops"]:
+            return self.s["ev_hops"][eid]
+        rel = ev.get("content", {}).get("m.relates_to") or {}
+        scope = room + "|" + (rel.get("event_id", "") if rel.get("rel_type") == "m.thread" else "")
+        sender = ev["sender"]
+        if self.is_human(sender):
+            h = 0
+        else:
+            carried = self.s["carry"].get(sender)
+            fresh = carried["h"] if carried and carried["at"] > self._now - CARRY_S else 0
+            h = max(self.s["hops"].get(scope, 0), fresh) + 1
+        self.s["hops"][scope] = h
+        self.s["ev_hops"][eid] = h
+        return h
+
+    def _timeline(self, agent, room, ev, now, initial):
+        eid, sender = ev.get("event_id"), ev.get("sender")
+        if not eid:
+            return
+        self._now = now
+        i = self._index(room, eid)
+        A = self.s["agents"][agent]
+        c = ev.get("content", {})
+        countable = (ev.get("type") == "m.room.message" and (c.get("m.relates_to") or {}).get("rel_type") != "m.replace"
+                     and c.get("msgtype") != "m.notice" and "body" in c)
+        hops = self._hops(room, ev) if countable else None
+        if sender == agent:                 # writing here means you've read up to here
+            A["read"][room] = max(A["read"].get(room, 0), i)
+            A["woken"][room] = max(A["woken"].get(room, 0), i)
+            return
+        if initial:
+            A["woken"][room] = max(A["woken"].get(room, 0), i)
+            return
+        if not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room):
+            return
+        ts = ev.get("origin_server_ts")
+        if ts is not None and ts / 1000 < now - self.stale:
+            return
+        setting = self.setting(agent, room)
+        if setting == "never":
+            return
+        dm = self.is_dm(agent, room)
+        why = []
+        if dm:
+            why.append("dm")
+        if self._mentions(agent, c):
+            why.append("mention")
+        if self._room_mention(c) and self.is_human(sender) and not dm:
+            why.append("room")
+        if setting != "mentions" and not dm:
+            why.append("channel")
+        if not why:
+            return
+        item = {"room": room, "event_id": eid, "idx": i, "sender": sender, "ts": ev.get("origin_server_ts")}
+        spawns = list(dict.fromkeys(LIGAND.findall(c.get("body", ""))))
+        if spawns:
+            item["ligand"] = {"projects": spawns, "allowed": ligand_spawn_allowed(self.power(room, sender))}
+        # this message woke (or would wake) the agent: its next post anywhere continues the chain
+        self.s["carry"][agent] = {"h": hops, "at": now}
+        if not self.is_human(sender) and hops >= HOP_LIMIT:
+            self._log(agent, now, "suppressed", "hops", [item], why)
+            return
+        slot = "digest" if setting.startswith("digest:") else "pending"
+        wait = int(setting[7:-1]) * 60 if slot == "digest" else self.debounce
+        if A[slot] is None:
+            A[slot] = {"due": now + wait, "items": [], "reasons": [], "created": now}
+        A[slot]["items"].append(item)
+        A[slot]["reasons"] = list(dict.fromkeys(A[slot]["reasons"] + why))
+
+    def _mentions(self, agent, c) -> bool:
+        m = c.get("m.mentions")
+        if isinstance(m, dict):             # intentional mentions (spec v1.7): trust only these
+            return agent in (m.get("user_ids") or [])
+        body = c.get("body", "")
+        return agent in body or re.search(r"(?<![\w@])@" + re.escape(localpart(agent)) + r"(?![\w-])", body) is not None
+
+    def _room_mention(self, c) -> bool:
+        m = c.get("m.mentions")
+        if isinstance(m, dict):
+            return bool(m.get("room"))
+        return re.search(r"(?<![\w@])@room\b", c.get("body", "")) is not None
+
+    # -- delivery ------------------------------------------------------------------------
+
+    def due(self, now: float) -> list[dict]:
+        """Wakes to hand to sinks now. Applies read markers and the rate limit at delivery time."""
+        out = []
+        for agent, A in self.s["agents"].items():
+            if agent not in self.cfg["agents"]:
+                continue
+            for slot in ("pending", "digest"):
+                w = A[slot]
+                if not w or w["due"] > now:
+                    continue
+                A[slot] = None
+                items = [it for it in w["items"] if it.get("invite") or it["idx"] > A["read"].get(it["room"], 0)]
+                if not items:
+                    self._log(agent, now, "read", None, w["items"], w["reasons"])
+                    continue
+                A["delivered"] = [t for t in A["delivered"] if t > now - RATE_WINDOW]
+                if len(A["delivered"]) >= RATE_N:
+                    A["held"] += 1
+                    self._log(agent, now, "suppressed", "rate", items, w["reasons"])
+                    continue
+                A["delivered"].append(now)
+                for it in items:
+                    if not it.get("invite"):
+                        A["woken"][it["room"]] = max(A["woken"].get(it["room"], 0), it["idx"])
+                job = self._job(agent, items, w["reasons"], slot == "digest", A["held"])
+                A["held"] = 0
+                self._log(agent, now, "delivered", None, items, w["reasons"])
+                out.append(job)
+        return out
+
+    def _job(self, agent, items, reasons, digest, held) -> dict:
+        per, invites = {}, []
+        for it in items:
+            if it.get("invite"):
+                invites.append({"room": it["room"], "inviter": it["sender"], **it["invite"]})
+                continue
+            p = per.setdefault(it["room"], {"room": it["room"], "senders": [], "count": 0, "last_event": None})
+            p["count"] += 1
+            p["last_event"] = it["event_id"]
+            if it["sender"] not in p["senders"]:
+                p["senders"].append(it["sender"])
+        parts = []
+        for room, p in per.items():
+            p["label"] = self.label(agent, room, [localpart(s) for s in p["senders"]])
+            who = ", ".join(localpart(s) for s in p["senders"])
+            parts.append(f"{p['count']} new message{'s' if p['count'] != 1 else ''} in {p['label']}"
+                         + ("" if p["label"].startswith("DM") else f" from {who}") + f" (last event {p['last_event']})")
+        for inv in invites:
+            parts.append(f"invited to {inv['label']} by {clean(localpart(inv['inviter']))[:40]} ({inv['room']})")
+        # plain text a small model can act on: what happened, and the one command to run
+        todo = ["To read them, run: pewter inbox"] if per else []
+        if invites:
+            todo.append("To accept, run: pewter join " + (invites[0]["room"] if len(invites) == 1 else "ROOM")
+                        + " (pewter inbox lists pending invites)")
+        text = "[pewter] " + "; ".join(parts) + ". " + ". ".join(todo)
+        if held:
+            text += f" ({held} earlier wake(s) held back by the rate limit)"
+        ligand = [it["ligand"] for it in items if "ligand" in it]
+        return {"agent": agent, "text": text, "reasons": reasons, "digest": digest, "rooms": list(per.values()),
+                "held_before": held, **({"ligand": ligand} if ligand else {}), **({"invites": invites} if invites else {})}
+
+    def _log(self, agent, now, status, why, items, reasons):
+        log = self.s["agents"][agent]["log"]
+        log.append({"at": now, "status": status, "why": why, "reasons": reasons,
+                    "events": [it["event_id"] or "invite:" + it["room"] for it in items]})
+        del log[:-200]
+
+    def _prune(self):
+        for r in self.s["idx"].values():
+            ev = r["events"]
+            if len(ev) > KEEP_EVENTS:
+                for eid, _ in sorted(ev.items(), key=lambda kv: kv[1])[:len(ev) - KEEP_EVENTS]:
+                    del ev[eid]
+        for who, c in list(self.s["carry"].items()):
+            if c["at"] < self._now - CARRY_S:
+                del self.s["carry"][who]
+        eh = self.s["ev_hops"]
+        if len(eh) > KEEP_EVENTS:
+            for eid in list(eh)[:len(eh) - KEEP_EVENTS]:
+                del eh[eid]

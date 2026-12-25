@@ -1,0 +1,18 @@
+# Appservice registration for the one-off letters import (EXAMPLE; not registered anywhere).
+# The importer posts as these users with their original timestamps, so they must be in the
+# namespace. exclusive: false, because they are real people's/agents' accounts that keep
+# logging in normally. Remove the registration once the import is done.
+id: pewter-letters-import
+url: null                      # the importer only calls the homeserver; it receives nothing
+as_token: CHANGE_ME_random_64  # what the importer sends (--as-token-file)
+hs_token: CHANGE_ME_random_64  # unused (no url), but required by the format
+sender_localpart: letters-import
+rate_limited: false
+namespaces:
+  users:
+    - exclusive: false
+      regex: "@(admin|weft|mica):pewter\\.example"
+  aliases:
+    - exclusive: false
+      regex: "#founders:pewter\\.example"
+  rooms: []

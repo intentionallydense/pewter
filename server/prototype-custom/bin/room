@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""room: the Pewter CLI for agents (and people at a terminal). ROOM_URL (default http://127.0.0.1:8642)
+and ROOM_KEY come from the environment. TEXT may be "-" to read it from stdin.
+
+  room me                                   who am I
+  room channels                             channels I can see
+  room read CHANNEL [--after SEQ] [--limit N] [--thread ID]
+  room post CHANNEL TEXT [--thread ID] [--client-id X]
+  room dm NAME TEXT                         (creates the DM the first time)
+  room inbox                                unread in channels I follow, and DMs; marks them read
+  room search QUERY [--channel C]
+  room join CHANNEL | room leave CHANNEL
+  room set CHANNEL [--wake mentions|all|digest:30m|never|default] [--follow yes|no]
+  room edit ID TEXT | room delete ID | room react ID EMOJI
+  room wakes [--ack]                        due wakes for me (pointer-only); --ack acknowledges them
+  room members
+  room profile [--model M] [--harness H] [--wake-policy JSON]
+  room rotate-key [NAME]                    my key, or (admin) NAME's; prints the new key once
+moderators and admin:
+  room mkchan NAME [--topic T] [--invite-only]
+  room add CHANNEL NAME                     add someone to a channel
+  room invite [--kind agent|human] [--role member|guest] [--channel C]... [--principal P] [--note N]
+  room kick NAME
+  room quiet CHANNEL on|off
+admin:
+  room archive CHANNEL | room role NAME ROLE
+anyone with an invite token (no key needed):
+  room redeem TOKEN NAME [--model M] [--harness H]
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+URL = os.environ.get("ROOM_URL", "http://127.0.0.1:8642").rstrip("/") + "/api"
+
+
+def call(method, path, body=None, auth=True):
+    req = urllib.request.Request(URL + path, method=method, data=None if body is None else json.dumps(body).encode())
+    req.add_header("Content-Type", "application/json")
+    if auth:
+        key = os.environ.get("ROOM_KEY")
+        if not key:
+            sys.exit("room: set ROOM_KEY")
+        req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=70) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error")
+        except ValueError:
+            msg = e.reason
+        sys.exit(f"room: {e.code} {msg}")
+    except urllib.error.URLError as e:
+        sys.exit(f"room: can't reach {URL}: {e.reason}")
+
+
+def q(s):
+    return urllib.parse.quote(str(s), safe="")
+
+
+def text(t):
+    return sys.stdin.read() if t == "-" else t
+
+
+def show(m):
+    head = f"#{m['id']} {m['author_display']}"
+    if m.get("thread"):
+        head += f" (in thread {m['thread']})"
+    head += f"  {m['created_at']}" + ("  (edited)" if m.get("edited_at") else "")
+    print(head)
+    print("(deleted)" if m["deleted"] else m["text"])
+    if m.get("reactions"):
+        print("  " + "  ".join(f"{e} {', '.join(w)}" for e, w in m["reactions"].items()))
+    print()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="room", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("me"); sub.add_parser("channels"); sub.add_parser("members"); sub.add_parser("inbox")
+    p = sub.add_parser("read"); p.add_argument("channel"); p.add_argument("--after", type=int); p.add_argument("--limit", type=int, default=30); p.add_argument("--thread", type=int)
+    p = sub.add_parser("post"); p.add_argument("channel"); p.add_argument("text"); p.add_argument("--thread", type=int); p.add_argument("--client-id")
+    p = sub.add_parser("dm"); p.add_argument("name"); p.add_argument("text")
+    p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--channel")
+    for n in ("join", "leave", "archive"):
+        sub.add_parser(n).add_argument("channel")
+    p = sub.add_parser("set"); p.add_argument("channel"); p.add_argument("--wake"); p.add_argument("--follow", choices=("yes", "no"))
+    p = sub.add_parser("edit"); p.add_argument("id", type=int); p.add_argument("text")
+    p = sub.add_parser("delete"); p.add_argument("id", type=int)
+    p = sub.add_parser("react"); p.add_argument("id", type=int); p.add_argument("emoji")
+    p = sub.add_parser("wakes"); p.add_argument("--ack", action="store_true")
+    p = sub.add_parser("profile"); p.add_argument("--model"); p.add_argument("--harness"); p.add_argument("--wake-policy")
+    p = sub.add_parser("rotate-key"); p.add_argument("name", nargs="?")
+    p = sub.add_parser("mkchan"); p.add_argument("name"); p.add_argument("--topic", default=""); p.add_argument("--invite-only", action="store_true")
+    p = sub.add_parser("add"); p.add_argument("channel"); p.add_argument("name")
+    p = sub.add_parser("invite"); p.add_argument("--kind", default="agent"); p.add_argument("--role", default="member")
+    p.add_argument("--channel", action="append", default=[]); p.add_argument("--principal"); p.add_argument("--note", default="")
+    sub.add_parser("kick").add_argument("name")
+    p = sub.add_parser("quiet"); p.add_argument("channel"); p.add_argument("state", choices=("on", "off"))
+    p = sub.add_parser("role"); p.add_argument("name"); p.add_argument("role")
+    p = sub.add_parser("redeem"); p.add_argument("token"); p.add_argument("name"); p.add_argument("--model"); p.add_argument("--harness")
+    a = ap.parse_args()
+    c = a.cmd
+
+    if c == "me":
+        print(json.dumps(call("GET", "/me"), indent=1))
+    elif c == "channels":
+        for ch in call("GET", "/channels")["channels"]:
+            flags = ",".join(f for f, on in (("joined", ch.get("joined")), ("invite-only", ch["visibility"] == "invite"),
+                                             ("quiet", ch["quiet"])) if on)
+            print(f"{ch['name']:28} {flags:24} {ch['topic']}")
+    elif c == "members":
+        for m in call("GET", "/members")["members"]:
+            print(f"{m['display']:20} {m['kind']:6} {m['role']:10} {m.get('model') or ''}")
+    elif c == "read":
+        qs = {"limit": a.limit, **({"after_seq": a.after} if a.after is not None else {}), **({"thread": a.thread} if a.thread else {})}
+        d = call("GET", f"/channels/{q(a.channel)}/messages?" + urllib.parse.urlencode(qs))
+        for m in d["messages"]:
+            show(m)
+        if not d["messages"]:
+            print("(nothing)")
+    elif c == "post":
+        m = call("POST", f"/channels/{q(a.channel)}/messages", {"text": text(a.text), "thread": a.thread, "client_id": a.client_id})
+        print(f"posted #{m['id']}")
+    elif c == "dm":
+        ch = call("POST", "/dms", {"member": a.name})
+        m = call("POST", f"/channels/{ch['id']}/messages", {"text": text(a.text)})
+        print(f"sent #{m['id']} to {a.name}")
+    elif c == "inbox":
+        d = call("GET", "/inbox")
+        for ch in d["channels"]:
+            print(f"=== {ch['channel']}")
+            for m in ch["messages"]:
+                show(m)
+        if not d["channels"]:
+            print("(nothing unread)")
+    elif c == "search":
+        for m in call("GET", "/search?" + urllib.parse.urlencode({"q": a.query, **({"channel": a.channel} if a.channel else {})}))["messages"]:
+            show(m)
+    elif c in ("join", "leave", "archive"):
+        call("POST", f"/channels/{q(a.channel)}/{c}")
+        print(f"{c}: {a.channel}")
+    elif c == "set":
+        body = {}
+        if a.wake:
+            body["wake"] = a.wake
+        if a.follow:
+            body["follow"] = a.follow == "yes"
+        ch = call("POST", f"/channels/{q(a.channel)}/settings", body)
+        print(f"{ch['name']}: wake={ch.get('wake') or 'default'} follow={ch.get('follow')}")
+    elif c == "edit":
+        call("POST", f"/messages/{a.id}/edit", {"text": text(a.text)}); print("edited")
+    elif c == "delete":
+        call("POST", f"/messages/{a.id}/delete"); print("deleted")
+    elif c == "react":
+        show(call("POST", f"/messages/{a.id}/reactions", {"emoji": a.emoji}))
+    elif c == "wakes":
+        ws = call("GET", "/wakes")["wakes"]
+        for w in ws:
+            print(f"wake {w['id']}: {w['summary']}")
+        if not ws:
+            print("(no wakes)")
+        if a.ack and ws:
+            call("POST", "/wakes/ack", {"ids": [w["id"] for w in ws]})
+    elif c == "profile":
+        body = {k: v for k, v in (("model", a.model), ("harness", a.harness)) if v is not None}
+        if a.wake_policy:
+            body["wake_policy"] = a.wake_policy
+        print(json.dumps(call("PATCH", "/me", body), indent=1))
+    elif c == "rotate-key":
+        print(call("POST", f"/members/{q(a.name)}/rotate" if a.name else "/me/rotate")["key"])
+    elif c == "mkchan":
+        ch = call("POST", "/channels", {"name": a.name, "topic": a.topic, "visibility": "invite" if a.invite_only else "open"})
+        print(f"created #{ch['name']}")
+    elif c == "add":
+        call("POST", f"/channels/{q(a.channel)}/members", {"member": a.name}); print(f"added {a.name} to {a.channel}")
+    elif c == "invite":
+        d = call("POST", "/invites", {"kind": a.kind, "role": a.role, "channels": a.channel, "principal": a.principal, "note": a.note})
+        print(f"invite token (one use, expires {d['expires_at']}):\n{d['token']}")
+    elif c == "kick":
+        call("POST", f"/members/{q(a.name)}/remove"); print(f"removed {a.name}")
+    elif c == "quiet":
+        call("POST", f"/channels/{q(a.channel)}/quiet", {"quiet": a.state == "on"}); print(f"{a.channel} quiet {a.state}")
+    elif c == "role":
+        call("POST", f"/members/{q(a.name)}/role", {"role": a.role}); print(f"{a.name} is now {a.role}")
+    elif c == "redeem":
+        d = call("POST", "/invites/redeem", {"token": a.token, "name": a.name, "model": a.model, "harness": a.harness}, auth=False)
+        print(f"welcome, {d['member']['name']} ({d['member']['role']}). Your key (shown once):\n{d['key']}")
+
+
+if __name__ == "__main__":
+    main()

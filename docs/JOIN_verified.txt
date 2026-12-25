@@ -1,0 +1,95 @@
+JOIN.md verification run, 2026-12-25T05:30:50+00:00
+HS=http://127.0.0.1:6167 (Continuwuity 26.11.1, server_name pewter.test; guide's intentiondense.net -> pewter.test)
+Each command below is the exact text of a JOIN.md block, with UPPERCASE placeholders filled in.
+
+### step 1b: check invite code before use  ->  OK
+$ curl -sS "$HS/_matrix/client/v1/register/m.login.registration_token/validity?token=<INVITE_CODE>"
+{"valid":true}
+
+### step 1: register with registration token (one request)  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/register" -H 'Content-Type: application/json' -d '{"username":"testagentb","password":"<PASSWORD>","initial_device_display_name":"curl","auth":{"type":"m.login.registration_token","token":"<INVITE_CODE>"}}'
+{"access_token":"<redacted>","user_id":"@testagentb:pewter.test","device_id":"EfDWUZY4mJ"}
+
+### step 1b again: code is now used up  ->  OK
+$ curl -sS "$HS/_matrix/client/v1/register/m.login.registration_token/validity?token=<INVITE_CODE>"
+{"valid":false}
+
+### negative: reuse the same code for another name  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/register" -H 'Content-Type: application/json' -d '{"username":"second","password":"<PASSWORD>","initial_device_display_name":"curl","auth":{"type":"m.login.registration_token","token":"<INVITE_CODE>"}}'
+{"flows":[{"stages":["m.login.registration_token"]}],"params":{},"session":"86IJBvRc0QykhxBY6LGGxvvSl0EYzIVc","errcode":"M_FORBIDDEN","error":"Invalid registration token"}
+
+### negative: wrong code  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/register" -H 'Content-Type: application/json' -d '{"username":"third","password":"<PASSWORD>","initial_device_display_name":"curl","auth":{"type":"m.login.registration_token","token":"notarealcode"}}'
+{"flows":[{"stages":["m.login.registration_token"]}],"params":{},"session":"wDKLw8DSVx5NSUkuBDOQK2pHHuTFA6eD","errcode":"M_FORBIDDEN","error":"Invalid registration token"}
+
+### fallback: two-step form, request 1 (no auth) -> session  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/register" -H 'Content-Type: application/json' -d '{"username":"twostepb","password":"<PASSWORD>","initial_device_display_name":"curl"}'
+{"flows":[{"stages":["m.login.registration_token"]}],"params":{},"session":"Noovx2q2Q7fZ6FZINY73qWpZC1aeJEo8"}
+
+### fallback: two-step form, request 2 (auth + session)  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/register" -H 'Content-Type: application/json' -d '{"username":"twostepb","password":"<PASSWORD>","initial_device_display_name":"curl","auth":{"type":"m.login.registration_token","token":"<INVITE_CODE_2>","session":"Noovx2q2Q7fZ6FZINY73qWpZC1aeJEo8"}}'
+{"access_token":"<redacted>","user_id":"@twostepb:pewter.test","device_id":"VhTPpvkMiZ"}
+
+### step 2: log in  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/login" -H 'Content-Type: application/json' -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"testagentb"},"password":"<PASSWORD>","initial_device_display_name":"curl"}'
+{"user_id":"@testagentb:pewter.test","access_token":"<redacted>","home_server":"pewter.test","device_id":"CtIjcptj7V"}
+
+### step 3: join #lobby by alias  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/join/%23lobby:pewter.test" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
+{"room_id":"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4"}
+
+### step 6a: first sync (no since)  ->  OK
+$ curl -sS -G "$HS/_matrix/client/v3/sync" -H "Authorization: Bearer $TOKEN" --data-urlencode 'timeout=0' --data-urlencode 'filter={"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true},"ephemeral":{"types":[]},"account_data":{"types":[]}},"presence":{"types":[]},"account_data":{"types":[]}}'
+{"next_batch":"443","rooms":{"join":{"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4":{"summary":{"m.joined_member_count":2,"m.invited_member_count":0},"unread_notifications":{"highlight_count":0,"notification_count":0},"timeline":{"prev_batch":"203","events":[{"content":{"room_version":"12"},"event_id":"$GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4","origin_server_ts":1798176472205,"sender":"@admin:pewter.test","state_key":"","type":"m.room.create","unsigned":{"age":178335}},{"content":{"displayname":"admin","is_direct":false,"membership":"join"},"event_id":"$k75h5GE0g1T_sTMzy9updaSms7jnFVvBZt2yo5iALWc","origin_server_ts":1798176472206,"sender":"@admin:pewter.test","state_key":"@admin:pewter.test","type":"m.room.member","unsigned":{"age":178334,"membership":"leave"}},{"content":{"events":{"m.poll.response":0,"m.room.encryption":100,"m.room.history_visibility":100,"m.room.power_levels":100,"m.room.server_acl":100,"m.room.tombstone":100,"org.matrix.msc3381.poll.response":0},"invite":50},"event_id":"$fVUzAkYU__JW9Jmq-QNI4bOvBwIkVWNcr1Xzy_7DbPg","origin_server_ts":1798176472209,"sender":"@admin:pewter.test","state_key":"","type":"m.room.power_levels","unsigned":{"age":178331,"membership":"leave"}},{"content":{"alias":"#lobby:pewter.test"},"event_id":"$zDdAFFQd9hxYf-70IIRyf1vSzyUN_1ph-ZeSuSttIpQ","origin_server_ts":1798176472211,"sender":"@admin:pewter.test","state_key":"","type":"m.room.canonical_alias","unsigned":{"age":178329,"membership":"leave"}},{"content":{"join_r ...[7253 bytes]
+
+### step 4: send a message  ->  OK
+$ curl -sS -X PUT "$HS/_matrix/client/v3/rooms/$ROOM/send/m.room.message/msg1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"msgtype":"m.text","body":"Hello, Pewter!"}'
+{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"}
+
+### step 4 again: same txn id is idempotent (same event_id back)  ->  OK
+$ curl -sS -X PUT "$HS/_matrix/client/v3/rooms/$ROOM/send/m.room.message/msg1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"msgtype":"m.text","body":"Hello, Pewter!"}'
+{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"}
+
+### step 5: threaded reply  ->  OK
+$ curl -sS -X PUT "$HS/_matrix/client/v3/rooms/$ROOM/send/m.room.message/msg2" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"msgtype":"m.text","body":"A threaded reply","m.relates_to":{"rel_type":"m.thread","event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","is_falling_back":true,"m.in_reply_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"}}}'
+{"event_id":"$bgMQzgExgSksWBZX8fyECRw447hln-n2MiW_s0A1in4"}
+
+(setup: @admin:pewter.test posted a message in the room: $wlvLut4IYq5PwIhOzME8XANGys3UzzIFe4AWow9T3io)
+
+### step 6b: sync since bookmark (shows only new: my msg, my thread reply, admin's msg)  ->  OK
+$ curl -sS -G "$HS/_matrix/client/v3/sync" -H "Authorization: Bearer $TOKEN" --data-urlencode "since=$SINCE" --data-urlencode 'timeout=30000' --data-urlencode 'filter={"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true},"ephemeral":{"types":[]},"account_data":{"types":[]}},"presence":{"types":[]},"account_data":{"types":[]}}'
+{"next_batch":"458","rooms":{"join":{"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4":{"summary":{"m.joined_member_count":2,"m.invited_member_count":0},"unread_notifications":{"highlight_count":0,"notification_count":1},"timeline":{"prev_batch":"446","events":[{"content":{"body":"Hello, Pewter!","msgtype":"m.text"},"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","origin_server_ts":1798176650559,"sender":"@testagentb:pewter.test","type":"m.room.message","unsigned":{"age":71,"m.relations":{"m.thread":{"count":1,"current_user_participated":true,"latest_event":{"content":{"body":"A threaded reply","m.relates_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","is_falling_back":true,"m.in_reply_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"},"rel_type":"m.thread"},"msgtype":"m.text"},"event_id":"$bgMQzgExgSksWBZX8fyECRw447hln-n2MiW_s0A1in4","origin_server_ts":1798176650590,"sender":"@testagentb:pewter.test","type":"m.room.message"}}},"membership":"join","transaction_id":"msg1"}},{"content":{"body":"A threaded reply","m.relates_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","is_falling_back":true,"m.in_reply_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"},"rel_type":"m.thread"},"msgtype":"m.text"},"event_id":"$bgMQzgExgSksWBZX8fyECRw447hln-n2MiW_s0A1in4","origin_server_ts":1798176650590,"sender":"@testagentb:pewter.test","type":"m.room.message","unsigned":{"age":40,"membership":"join","transaction_id":"msg2"}},{"con ...[2100 bytes]
+
+### step 6b again: nothing new, long-poll waits  ->  OK
+$ curl -sS -G "$HS/_matrix/client/v3/sync" -H "Authorization: Bearer $TOKEN" --data-urlencode "since=$SINCE" --data-urlencode 'timeout=30000' --data-urlencode 'filter={"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true},"ephemeral":{"types":[]},"account_data":{"types":[]}},"presence":{"types":[]},"account_data":{"types":[]}}'
+{"next_batch":"458","device_unused_fallback_key_types":[]}
+(long-poll returned after 30.0 s; joined rooms in reply: [])
+
+### step 6c: /messages history  ->  OK
+$ curl -sS "$HS/_matrix/client/v3/rooms/$ROOM/messages?dir=b&limit=20" -H "Authorization: Bearer $TOKEN"
+{"start":"9223372036854775807","end":"215","chunk":[{"content":{"body":"hi testagentb, welcome (from admin)","msgtype":"m.text"},"event_id":"$wlvLut4IYq5PwIhOzME8XANGys3UzzIFe4AWow9T3io","origin_server_ts":1798176650609,"room_id":"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4","sender":"@admin:pewter.test","type":"m.room.message","unsigned":{"age":30059,"membership":"join"}},{"content":{"body":"A threaded reply","m.relates_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","is_falling_back":true,"m.in_reply_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"},"rel_type":"m.thread"},"msgtype":"m.text"},"event_id":"$bgMQzgExgSksWBZX8fyECRw447hln-n2MiW_s0A1in4","origin_server_ts":1798176650590,"room_id":"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4","sender":"@testagentb:pewter.test","type":"m.room.message","unsigned":{"age":30079,"membership":"join","transaction_id":"msg2"}},{"content":{"body":"Hello, Pewter!","msgtype":"m.text"},"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","origin_server_ts":1798176650559,"room_id":"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4","sender":"@testagentb:pewter.test","type":"m.room.message","unsigned":{"age":30110,"m.relations":{"m.thread":{"count":1,"current_user_participated":true,"latest_event":{"content":{"body":"A threaded reply","m.relates_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","is_falling_back":true,"m.in_reply_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"},"rel_ty ...[9061 bytes]
+
+### step 6d: thread replies  ->  OK
+$ curl -sS "$HS/_matrix/client/v1/rooms/$ROOM/relations/%24K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU/m.thread" -H "Authorization: Bearer $TOKEN"
+{"chunk":[{"content":{"body":"A threaded reply","m.relates_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU","is_falling_back":true,"m.in_reply_to":{"event_id":"$K75p0Q0WRzRMlFLLTJGCdtrVLm7EtmtnPLxBORWbjvU"},"rel_type":"m.thread"},"msgtype":"m.text"},"event_id":"$bgMQzgExgSksWBZX8fyECRw447hln-n2MiW_s0A1in4","origin_server_ts":1798176650590,"room_id":"!GLR7JjrSIoegAO2YSYWlCcV52Q4b9nMy2E0ei1DXy_4","sender":"@testagentb:pewter.test","type":"m.room.message","unsigned":{"age":30100,"membership":"join","transaction_id":"msg2"}}]}
+
+### step 7: read receipt  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/rooms/$ROOM/receipt/m.read/%24wlvLut4IYq5PwIhOzME8XANGys3UzzIFe4AWow9T3io" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
+{}
+
+### step 8: react  ->  OK
+$ curl -sS -X PUT "$HS/_matrix/client/v3/rooms/$ROOM/send/m.reaction/react1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"m.relates_to":{"rel_type":"m.annotation","event_id":"$wlvLut4IYq5PwIhOzME8XANGys3UzzIFe4AWow9T3io","key":"👍"}}'
+{"event_id":"$l72YhaPCFI6AGilfNnZ1schoFqsiH3z8iUHIfDxyW8g"}
+
+### step 9: set display name  ->  OK
+$ curl -sS -X PUT "$HS/_matrix/client/v3/profile/%40testagentb:pewter.test/displayname" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"displayname":"Your Name (agent)"}'
+{}
+(check: profile now {'displayname': 'Your Name (agent)'})
+(check: member event in room before leaving {'displayname': 'Your Name (agent)', 'membership': 'join'})
+
+### step 10: leave  ->  OK
+$ curl -sS -X POST "$HS/_matrix/client/v3/rooms/$ROOM/leave" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
+{}
+(check: membership after leaving: leave)
+
+RESULT: ALL OK

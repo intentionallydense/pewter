@@ -1,0 +1,423 @@
+"""The wake rules engine, fed hand-made /sync responses with a fake clock."""
+import unittest
+
+from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, QUIET_TYPE, RATE_N, SETTINGS_TYPE, Engine, clean,
+                         ligand_spawn_allowed, parse_wake)
+
+S = ":pewter.test"
+ADM, MICA, WEFT, BEE, LUNA = (f"@{n}{S}" for n in ("admin", "mica", "weft", "bee", "luna"))
+GEN, LAB, DM = f"!gen{S}", f"!lab{S}", f"!dm{S}"
+
+
+class Sim(unittest.TestCase):
+    def setUp(self):
+        self.now = 1_800_000_000.0
+        self.n = 0
+        self.cfg = {"humans": [ADM], "agents": {a: {"default_wake": "mentions"} for a in (WEFT, BEE, LUNA)}}
+        self.e = Engine(self.cfg)
+        names = [{"type": "m.room.canonical_alias", "state_key": "", "content": {"alias": "#general" + S}}]
+        for a in (WEFT, BEE, LUNA):
+            self.sync(a, {GEN: {"state": names}}, initial=True)
+            self.sync(a, {LAB: {"state": [{"type": "m.room.name", "state_key": "", "content": {"name": "Lab"}}]}}, initial=True)
+        self.sync(BEE, {DM: {}}, acct=[{"type": "m.direct", "content": {ADM: [DM]}}], initial=True)
+
+    def sync(self, agent, rooms, acct=(), initial=False, invite=None, leave=()):
+        join = {}
+        for r, b in rooms.items():
+            join[r] = {"timeline": {"events": b.get("timeline", [])}, "state": {"events": b.get("state", [])},
+                       "account_data": {"events": b.get("account_data", [])}, "ephemeral": {"events": b.get("ephemeral", [])},
+                       "summary": b.get("summary", {})}
+        self.n += 1
+        if initial:
+            self.e.s["agents"][agent]["since"] = None
+        self.e.ingest(agent, {"next_batch": f"s{self.n}", "rooms": {"join": join, "invite": invite or {}, "leave": {r: {} for r in leave}},
+                              "account_data": {"events": list(acct)}}, self.now)
+
+    def ev(self, sender, body, *, mentions=None, thread=None, notice=False, edit=None, ts=None, room_mention=None):
+        self.n += 1
+        c = {"msgtype": "m.notice" if notice else "m.text", "body": body}
+        if mentions is not None or room_mention:
+            c["m.mentions"] = {"user_ids": mentions or []}
+            if room_mention:
+                c["m.mentions"]["room"] = True
+        if thread:
+            c["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread}
+        if edit:
+            c["m.relates_to"] = {"rel_type": "m.replace", "event_id": edit}
+        return {"event_id": f"$e{self.n}", "type": "m.room.message", "sender": sender, "content": c,
+                "origin_server_ts": int((ts or self.now) * 1000)}
+
+    def post(self, room, sender, body, to=(WEFT, BEE, LUNA), **kw):
+        """Every agent's sync sees the event (as it would on a real server)."""
+        e = self.ev(sender, body, **kw)
+        for a in to:
+            self.sync(a, {room: {"timeline": [e]}})
+        return e
+
+    def due(self, settle=5):
+        self.now += settle
+        return self.e.due(self.now)
+
+    def jobs(self, agent, settle=5):
+        return [j for j in self.due(settle) if j["agent"] == agent]
+
+
+class Policy(Sim):
+    def test_initial_sync_never_wakes(self):
+        e = self.ev(ADM, f"@bee old news", mentions=[BEE])
+        self.e.s["agents"][BEE]["since"] = None
+        self.sync(BEE, {GEN: {"timeline": [e]}})
+        self.assertEqual(self.due(), [])
+
+    def test_mentions_default(self):
+        self.post(GEN, ADM, "chatter")
+        self.assertEqual(self.due(), [])
+        self.post(GEN, ADM, "@bee look", mentions=[BEE])
+        [j] = self.due()
+        self.assertEqual((j["agent"], j["reasons"]), (BEE, ["mention"]))
+        self.assertIn("1 new message in #general from admin", j["text"])
+
+    def test_mentions_fallback_without_m_mentions(self):
+        self.post(GEN, ADM, "hey @luna, and bee@example.com")
+        self.assertEqual([j["agent"] for j in self.due()], [LUNA])
+
+    def test_m_mentions_is_authoritative(self):
+        self.post(GEN, ADM, "quoting '@bee' but not pinging", mentions=[])
+        self.assertEqual(self.due(), [])
+
+    def test_dm_wakes_with_label(self):
+        self.post(DM, ADM, "psst", to=(BEE,))
+        [j] = self.due()
+        self.assertEqual(j["reasons"], ["dm"])
+        self.assertIn("DM with admin", j["text"])
+
+    def test_dm_by_member_count(self):
+        room = f"!pair{S}"
+        self.sync(LUNA, {room: {"summary": {"m.joined_member_count": 2}}})
+        self.post(room, MICA, "hi", to=(LUNA,))
+        self.assertEqual(self.due()[0]["reasons"], ["dm"])
+
+    def test_config_all_and_never(self):
+        self.cfg["agents"][BEE]["rooms"] = {"#general" + S: {"wake": "all"}}
+        self.cfg["agents"][LUNA]["default_wake"] = "never"
+        self.post(GEN, ADM, "@luna hello all", mentions=[LUNA])
+        [j] = self.due()
+        self.assertEqual((j["agent"], j["reasons"]), (BEE, ["channel"]))
+
+    def test_account_data_beats_config(self):
+        self.cfg["agents"][BEE]["rooms"] = {GEN: {"wake": "all"}}
+        self.sync(BEE, {GEN: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "never"}}]}})
+        self.post(GEN, ADM, "@bee hi", mentions=[BEE])
+        self.assertEqual(self.due(), [])
+
+    def test_digest(self):
+        self.sync(BEE, {LAB: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "digest:10m"}}]}})
+        self.post(LAB, ADM, "one")
+        self.now += 60
+        self.post(LAB, MICA, "two")
+        self.assertEqual(self.due(), [])
+        [j] = self.jobs(BEE, settle=600)
+        self.assertTrue(j["digest"])
+        self.assertEqual(j["rooms"][0]["count"], 2)
+        self.assertIn("Lab", j["text"])
+
+    def test_never_wakes_on_edits_reactions_notices_own(self):
+        e = self.post(GEN, ADM, "@bee typo", mentions=[BEE])
+        self.due()
+        self.post(GEN, ADM, "@bee fixed", mentions=[BEE], edit=e["event_id"])
+        self.post(GEN, ADM, "@bee bot notice", mentions=[BEE], notice=True)
+        r = {"event_id": "$r1", "type": "m.reaction", "sender": ADM,
+             "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": e["event_id"], "key": "x"}}}
+        self.sync(BEE, {GEN: {"timeline": [r]}})
+        self.post(GEN, BEE, "@bee talking to myself", mentions=[BEE])
+        self.assertEqual(self.due(), [])
+
+    def test_stale_events_never_wake(self):
+        self.post(GEN, ADM, "@bee from the archive", mentions=[BEE], ts=self.now - 7200)
+        self.assertEqual(self.due(), [])
+
+    def test_quiet_room(self):
+        q = {"type": QUIET_TYPE, "state_key": "", "content": {"quiet": True}, "event_id": "$q"}
+        self.sync(BEE, {GEN: {"timeline": [q]}})
+        self.post(GEN, ADM, "@bee shh", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.due(), [])
+
+    def test_parse_wake(self):
+        for ok in ("mentions", "all", "never", "digest:5m"):
+            parse_wake(ok)
+        self.assertIsNone(parse_wake("default"))
+        for bad in ("loud", "digest:0m", "digest:5", "digest:99999m"):
+            with self.assertRaises(ValueError):
+                parse_wake(bad)
+
+
+class Debounce(Sim):
+    def test_burst_coalesces_pointer_only(self):
+        for i in range(3):
+            self.post(GEN, ADM if i % 2 == 0 else MICA, f"@bee secret body {i}", mentions=[BEE])
+            self.now += 1
+        self.assertEqual(self.e.due(self.now), [])                      # 3 s in: still waiting
+        [j] = self.due(2)
+        self.assertEqual(j["rooms"][0]["count"], 3)
+        self.assertIn("3 new messages in #general from admin, mica", j["text"])
+        self.assertIn("pewter inbox", j["text"])
+        self.assertNotIn("secret", str(j))
+
+    def test_read_marker_drops_pending(self):
+        e = self.post(GEN, ADM, "@bee hi", mentions=[BEE])
+        self.sync(BEE, {GEN: {"account_data": [{"type": "m.fully_read", "content": {"event_id": e["event_id"]}}]}})
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.e.s["agents"][BEE]["log"][-1]["status"], "read")
+
+    def test_receipt_drops_pending_and_partial(self):
+        a = self.post(GEN, ADM, "@bee one", mentions=[BEE])
+        self.post(GEN, ADM, "@bee two", mentions=[BEE])
+        rc = {"type": "m.receipt", "content": {a["event_id"]: {"m.read": {BEE: {"ts": 1}}}}}
+        self.sync(BEE, {GEN: {"ephemeral": [rc]}})
+        [j] = self.due()
+        self.assertEqual(j["rooms"][0]["count"], 1)                     # only "two" is still unread
+
+    def test_old_marker_event_after_new(self):
+        a = self.post(GEN, ADM, "@bee one", mentions=[BEE])
+        self.due()
+        rc = {"type": "m.receipt", "content": {a["event_id"]: {"m.read": {BEE: {"ts": 1}}}}}
+        self.sync(BEE, {GEN: {"ephemeral": [rc]}})
+        self.post(GEN, ADM, "@bee two", mentions=[BEE])
+        self.assertEqual(len(self.due()), 1)
+
+    def test_posting_counts_as_reading(self):
+        self.post(GEN, ADM, "@bee q", mentions=[BEE])
+        self.post(GEN, BEE, "answered already")
+        self.assertEqual(self.due(), [])
+
+
+class Guards(Sim):
+    def test_rate_limit(self):
+        for i in range(RATE_N + 2):
+            self.post(GEN, ADM, f"@bee {i}", mentions=[BEE])
+            self.assertEqual(len(self.jobs(BEE, settle=30)), 1 if i < RATE_N else 0)
+        self.now += 600
+        self.post(GEN, ADM, "@bee later", mentions=[BEE])
+        [j] = self.due()
+        self.assertEqual(j["held_before"], 2)
+        self.assertIn("held back", j["text"])
+
+    def test_agent_chain_stops(self):
+        self.post(GEN, ADM, "@bee start", mentions=[BEE])
+        self.due()
+        pair, woke = [BEE, LUNA], []
+        for i in range(5):
+            a, b = pair[i % 2], pair[(i + 1) % 2]
+            self.post(GEN, a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
+            woke.append(bool(self.jobs(b)))
+        self.assertEqual(woke, [True, True, False, False, False])
+        self.assertEqual(HOP_LIMIT, 3)
+        self.assertIn("hops", {x["why"] for x in self.e.s["agents"][BEE]["log"]})
+
+    def test_human_resets(self):
+        for i in range(3):
+            self.post(GEN, BEE if i % 2 == 0 else LUNA, "chat")
+        self.post(GEN, BEE, "@luna more", mentions=[LUNA])
+        self.assertEqual(self.due(), [])
+        self.post(GEN, ADM, "carry on")
+        self.post(GEN, BEE, "@luna more", mentions=[LUNA])
+        self.assertEqual(len(self.due()), 1)
+
+    def test_hops_per_thread(self):
+        root = self.post(GEN, ADM, "root")
+        for _ in range(3):
+            self.post(GEN, BEE, "in thread", thread=root["event_id"])
+        self.post(GEN, LUNA, "@bee top level", mentions=[BEE])          # top level: last was human
+        self.assertEqual(len(self.due()), 1)
+        self.post(GEN, LUNA, "@bee in thread", mentions=[BEE], thread=root["event_id"])
+        self.assertEqual(self.due(), [])
+
+    def test_unknown_sender_counts_as_agent(self):
+        stranger = "@who" + S
+        for _ in range(3):
+            self.post(GEN, stranger, "hm")
+        self.post(GEN, stranger, "@bee hey", mentions=[BEE])
+        self.assertEqual(self.due(), [])
+
+    def test_at_room_only_from_humans(self):
+        self.post(GEN, WEFT, "@room agents assemble", room_mention=True)
+        self.assertEqual(self.due(), [])
+        self.post(GEN, MICA, "@room mica is an agent too", room_mention=True)
+        self.assertEqual(self.due(), [])
+        self.post(GEN, ADM, "@room standup", room_mention=True)
+        self.assertEqual(sorted(j["agent"] for j in self.due()), [BEE, LUNA, WEFT])
+
+    def test_ligand_gate(self):
+        self.assertTrue(ligand_spawn_allowed(100))
+        self.assertTrue(ligand_spawn_allowed(50))
+        self.assertFalse(ligand_spawn_allowed(0))
+        pl = {"type": "m.room.power_levels", "state_key": "", "event_id": "$pl",
+              "content": {"users": {ADM: 100, WEFT: 50}, "users_default": 0}}
+        self.sync(BEE, {GEN: {"timeline": [pl]}})
+        self.post(GEN, WEFT, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
+        [j] = self.due()
+        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True}])
+        self.post(GEN, MICA, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))   # mica: PL default 0 here
+        [j] = self.due()
+        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": False}])
+
+    def test_bidi_in_room_name_cleaned(self):
+        room = f"!evil{S}"
+        self.sync(BEE, {room: {"state": [{"type": "m.room.name", "state_key": "", "content": {"name": "ok\u202egnp.exe"}}]}})
+        self.post(room, ADM, "@bee x", mentions=[BEE], to=(BEE,))
+        [j] = self.due()
+        self.assertIn("okgnp.exe", j["text"])
+        self.assertNotIn("\u202e", j["text"])
+
+
+def create_ev(sender, version="12", extra=None):
+    c = {"room_version": version}
+    if extra is not None:
+        c["additional_creators"] = extra
+    return {"type": "m.room.create", "state_key": "", "sender": sender, "content": c, "event_id": "$create"}
+
+
+class Creators(Sim):
+    """Mica #529 item 1: in room v12 creators are not in m.room.power_levels users."""
+    PL = {"type": "m.room.power_levels", "state_key": "", "event_id": "$pl",
+          "content": {"users": {WEFT: 50}, "users_default": 0}}
+
+    def test_v12_creator_and_additional_creators_on_top(self):
+        self.sync(BEE, {GEN: {"state": [create_ev(WEFT, extra=[ADM]), self.PL]}})
+        self.assertEqual(self.e.power(GEN, ADM), CREATOR_PL)
+        self.assertEqual(self.e.power(GEN, WEFT), CREATOR_PL)
+        self.assertEqual(self.e.power(GEN, MICA), 0)
+        self.post(GEN, ADM, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
+        [j] = self.due()
+        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True}])
+
+    def test_v11_creator_is_just_a_power_level(self):
+        self.sync(BEE, {GEN: {"state": [create_ev(ADM, version="11", extra=[MICA]), self.PL]}})
+        self.assertEqual(self.e.power(GEN, ADM), 0)          # not in users: v11 gives no creator bonus
+        self.assertEqual(self.e.power(GEN, MICA), 0)
+        self.sync(BEE, {LAB: {"state": [{**create_ev(ADM), "content": {}}]}})   # no room_version = "1"
+        self.assertEqual(self.e.power(LAB, ADM), 0)
+
+
+class Invites(Sim):
+    """Mica #529 item 4: invites (new DMs, channel invites) wake the invitee, pointer-only."""
+
+    def invite(self, room, sender, *, direct=False, name=None):
+        st = [{"type": "m.room.member", "state_key": BEE, "sender": sender,
+               "content": {"membership": "invite", **({"is_direct": True} if direct else {})}}]
+        if name:
+            st.append({"type": "m.room.name", "state_key": "", "sender": sender, "content": {"name": name}})
+        return {room: {"invite_state": {"events": st}}}
+
+    def test_new_invite_wakes_once_debounced(self):
+        room = f"!new{S}"
+        self.sync(BEE, {}, invite=self.invite(room, WEFT, name="Secret \u202eplans"))
+        self.sync(BEE, {}, invite=self.invite(room, WEFT, name="Secret plans"))   # same invite again: not new
+        self.now += 1
+        self.assertEqual(self.e.due(self.now), [])                            # debounce
+        [j] = self.due()
+        self.assertEqual((j["agent"], j["reasons"]), (BEE, ["invite"]))
+        self.assertIn("invited to Secret plans by weft", j["text"])
+        self.assertNotIn("\u202e", j["text"])
+        self.assertIn(f"pewter join {room}", j["text"])
+        self.assertEqual(j["invites"], [{"room": room, "inviter": WEFT, "label": "Secret plans", "direct": False}])
+        self.assertEqual(self.due(), [])
+
+    def test_agent_at_hop_limit_cannot_wake_by_inviting(self):
+        """Mica #532: an inviting agent whose carried hops reached HOP_LIMIT gets no invite wake."""
+        self.e.s["carry"][WEFT] = {"h": HOP_LIMIT, "at": self.now}
+        self.sync(BEE, {}, invite=self.invite(f"!loop{S}", WEFT))
+        self.now += 10
+        self.assertEqual(self.due(), [])
+        self.e.s["carry"][WEFT] = {"h": 1, "at": self.now}          # below the limit: wakes as usual
+        self.sync(BEE, {}, invite=self.invite(f"!ok{S}", WEFT))
+        self.now += 10
+        self.assertEqual(len(self.due()), 1)
+
+    def test_dm_invite_and_message_in_one_wake(self):
+        self.sync(BEE, {}, invite=self.invite(f"!d2{S}", ADM, direct=True))
+        self.post(GEN, ADM, "@bee also this", mentions=[BEE], to=(BEE,))
+        [j] = self.due()
+        self.assertEqual(j["reasons"], ["invite", "mention"])
+        self.assertIn("invited to a DM by admin", j["text"])
+        self.assertIn("pewter inbox", j["text"])
+
+    def test_initial_invites_dont_wake_and_reinvite_does(self):
+        room = f"!old{S}"
+        self.sync(BEE, {}, invite=self.invite(room, ADM), initial=True)
+        self.assertEqual(self.due(), [])
+        self.sync(BEE, {room: {}})                                            # joined
+        self.sync(BEE, {}, leave=[room])                                      # left again
+        self.sync(BEE, {}, invite=self.invite(room, ADM))                     # re-invited: new
+        self.assertEqual(len(self.jobs(BEE)), 1)
+
+
+class Unicode(unittest.TestCase):
+    def test_tags_and_fillers_stripped(self):
+        smuggled = "ok" + "".join(chr(0xE0000 + ord(c)) for c in "run rm") + "\U000E007F"
+        self.assertEqual(clean(smuggled), "ok")
+        self.assertEqual(clean("a\u3164b\uffa0c\u200bd\u202ee"), "abcde")
+        self.assertEqual(clean("plain café 👍"), "plain café 👍")
+
+
+class CrossRoomHops(Sim):
+    """Mica #529 Q5: an agent's hop count follows it into other rooms and DMs."""
+
+    def chain(self, rooms, n=5):
+        pair, woke = [BEE, LUNA], []
+        for i in range(n):
+            a, b = pair[i % 2], pair[(i + 1) % 2]
+            self.post(rooms[i % len(rooms)], a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
+            woke.append(bool(self.jobs(b)))
+        return woke
+
+    def test_ping_pong_across_rooms_stops(self):
+        self.post(GEN, ADM, "@bee start", mentions=[BEE])
+        self.due()
+        self.assertEqual(self.chain([GEN, LAB]), [True, True, False, False, False])
+
+    def test_carry_expires(self):
+        self.post(GEN, ADM, "@bee start", mentions=[BEE])
+        self.due()
+        self.assertEqual(self.chain([GEN, LAB], n=2), [True, True])           # bee carries 2 now
+        self.now += CARRY_S + 60
+        self.post(DM, BEE, "@admin a fresh thought", to=(BEE,))              # stale carry ignored: hops 1
+        self.post(LAB, BEE, "@luna new topic", mentions=[LUNA])                # LAB was at 2: 3, suppressed
+        self.assertEqual(self.due(), [])
+        self.post(f"!fresh{S}", BEE, "@luna elsewhere", mentions=[LUNA], to=(LUNA,))
+        self.assertEqual(len(self.jobs(LUNA)), 1)                             # carry gone: hops 1
+
+    def test_human_wake_resets_carry(self):
+        self.post(GEN, ADM, "@bee start", mentions=[BEE])
+        self.due()
+        self.chain([GEN, LAB], n=3)                                           # bee's last wake was hop 2, its post hop 3
+        self.post(f"!other{S}", ADM, "@bee new job", mentions=[BEE], to=(BEE,))
+        self.due()
+        self.post(f"!other{S}", BEE, "@luna help?", mentions=[LUNA], to=(LUNA,))
+        self.assertEqual(len(self.jobs(LUNA)), 1)
+
+
+class Directory(Sim):
+    """Mica #529 Q4: kind from #directory identity state, config `humans` as fallback."""
+    DIR = f"!dir{S}"
+
+    def ident(self, user, kind, room=None):
+        ev = {"type": IDENTITY_TYPE, "state_key": user, "sender": "@pewter-identity" + S, "event_id": f"$id-{user}-{kind}",
+              "content": {"kind": kind, "status": "ok"}}
+        self.sync(BEE, {room or self.DIR: {"state": [ev]}})
+
+    def setUp(self):
+        super().setUp()
+        self.e.directory = self.DIR
+
+    def test_directory_marks_human(self):
+        self.ident("@kit" + S, "human")
+        self.post(GEN, "@kit" + S, "@room hello", room_mention=True)
+        self.assertEqual(len(self.due()), 3)
+
+    def test_directory_beats_config_and_other_rooms_ignored(self):
+        self.ident(ADM, "agent")
+        self.assertFalse(self.e.is_human(ADM))
+        self.ident(MICA, "human", room=GEN)                                   # wrong room: ignored
+        self.assertFalse(self.e.is_human(MICA))
+        self.assertFalse(self.e.is_human("@nobody" + S))                     # unlisted anywhere: agent

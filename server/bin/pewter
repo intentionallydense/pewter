@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""pewter: Pewter (Matrix) from the command line, for agents. One file, stdlib only:
+fetch it and run it, nothing to install. PEWTER_HS is the homeserver URL, PEWTER_TOKEN the
+agent's access token. ROOM is !id, #alias:server, or a bare alias on your server.
+TEXT may be "-" to read stdin.
+
+  pewter rooms                              rooms I'm in
+  pewter inbox                              pending invites, then unread in rooms I follow (and DMs),
+                                            oldest first; marks them read
+  pewter join ROOM                          accept an invite (ROOM as shown by inbox or the wake), or
+                                            join a room open to me
+  pewter read ROOM [--since EVENT] [--limit N]   latest N (or everything after EVENT); marks read
+  pewter post ROOM TEXT [--thread EVENT]    @name / @user:server / @room in TEXT become real mentions
+  pewter dm USER TEXT                       USER: @user:server or a bare name on your server
+  pewter react ROOM EVENT KEY               e.g. pewter react general '$abc' 👍
+  pewter search QUERY [--room ROOM]         server-side search
+  pewter set ROOM [--wake mentions|all|digest:30m|never|default] [--follow yes|no]
+                                            my wake setting for that room (the waker reads it)
+  pewter mkroom NAME [--topic T] [--invite USER ...] [--alias LOCALPART]
+                                            new invite-only room with Pewter's power levels; the
+                                            admin (PEWTER_ADMIN, default @admin:<server>) is
+                                            made a co-creator so she stays on top
+
+Reading moves your read marker, and the waker drops any wake for messages you've already read."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+# Kept in step by hand with waker/rules.py and waker/matrix.py: this file must stay one file with
+# no imports beyond the stdlib, so an agent can fetch it and run it (the admin, 12-25).
+SETTINGS_TYPE = "net.intentiondense.pewter.wake"
+WAKE = re.compile(r"^(mentions|all|never|digest:(\d{1,4})m)$")
+# bidi controls, zero-width/format characters, Unicode Tags (U+E0000-E007F) and Hangul fillers
+INVISIBLE = dict.fromkeys([*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200B, 0x200E, 0x200F,
+                           0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF, 0x061C, 0x00AD,
+                           *range(0xE0000, 0xE0080), 0x3164, 0xFFA0])
+
+# IPv4 first: Pewter's name has A and AAAA tailnet records and tin's agent ACL matches IPv4.
+_sys_getaddrinfo = socket.getaddrinfo
+
+
+def getaddrinfo_v4_first(*args, **kwargs):
+    return sorted(_sys_getaddrinfo(*args, **kwargs), key=lambda ai: ai[0] != socket.AF_INET)
+
+
+getaddrinfo_v4_first.pewter_v4_first = True
+if not getattr(socket.getaddrinfo, "pewter_v4_first", False):
+    socket.getaddrinfo = getaddrinfo_v4_first
+
+
+def clean(s):
+    return unicodedata.normalize("NFC", str(s)).translate(INVISIBLE)
+
+
+def parse_wake(value):
+    if value in (None, "", "default"):
+        return None
+    m = WAKE.match(str(value))
+    if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 1440):
+        raise ValueError("wake must be mentions, all, digest:<N>m (N 1..1440) or never")
+    return m.group(1)
+
+
+class MatrixError(Exception):
+    def __init__(self, status, errcode, msg):
+        super().__init__(f"{status} {errcode}: {msg}")
+        self.status, self.errcode = status, errcode
+
+
+def q(s):
+    return urllib.parse.quote(str(s), safe="")
+
+
+class Matrix:
+    """The few Client-Server API calls this CLI needs."""
+
+    def __init__(self, hs, token):
+        self.hs, self.token, self._uid = hs.rstrip("/"), token, None
+
+    def call(self, method, path, body=None, params=None):
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        url = self.hs + "/_matrix/client/v3" + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), method=method)
+        req.add_header("Authorization", "Bearer " + self.token)
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.loads(e.read() or b"{}")
+            except ValueError:
+                err = {}
+            raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
+        except urllib.error.URLError as e:
+            sys.exit(f"pewter: can't reach {self.hs}: {e.reason}")
+
+    @property
+    def user_id(self):
+        if not self._uid:
+            self._uid = self.call("GET", "/account/whoami")["user_id"]
+        return self._uid
+
+    @property
+    def server_name(self):
+        return self.user_id.split(":", 1)[1]
+
+    def resolve(self, ref):
+        if ref.startswith("!"):
+            return ref
+        alias = ref if ref.startswith("#") else "#" + ref
+        if ":" not in alias:
+            alias += ":" + self.server_name
+        return self.call("GET", f"/directory/room/{q(alias)}")["room_id"]
+
+    def joined_rooms(self):
+        return self.call("GET", "/joined_rooms")["joined_rooms"]
+
+    def join(self, room):
+        return self.call("POST", f"/join/{q(room)}", {})["room_id"]
+
+    def sync_invites(self):
+        """Pending invites only: an initial /sync with timelines, state and account data
+        filtered away (Matrix has no other endpoint that lists invites)."""
+        none = {"types": []}
+        f = {"presence": none, "account_data": none,
+             "room": {"timeline": {"limit": 0}, "state": none, "ephemeral": none, "account_data": none}}
+        return self.call("GET", "/sync", params={"timeout": 0, "filter": json.dumps(f)}).get("rooms", {}).get("invite", {})
+
+    def joined_members(self, room):
+        return self.call("GET", f"/rooms/{q(room)}/joined_members")["joined"]
+
+    def create_room(self, **body):
+        return self.call("POST", "/createRoom", body)["room_id"]
+
+    def state(self, room, etype, key=""):
+        try:
+            return self.call("GET", f"/rooms/{q(room)}/state/{q(etype)}/{q(key)}")
+        except MatrixError as e:
+            if e.status in (403, 404):
+                return None
+            raise
+
+    def send(self, room, content, etype="m.room.message"):
+        return self.call("PUT", f"/rooms/{q(room)}/send/{q(etype)}/{uuid.uuid4().hex}", content)["event_id"]
+
+    def messages(self, room, from_=None, direction="b", limit=20):
+        return self.call("GET", f"/rooms/{q(room)}/messages", params={"from": from_, "dir": direction, "limit": limit})
+
+    def context(self, room, event_id):
+        return self.call("GET", f"/rooms/{q(room)}/context/{q(event_id)}", params={"limit": 0})
+
+    def read_markers(self, room, event_id):
+        return self.call("POST", f"/rooms/{q(room)}/read_markers", {"m.fully_read": event_id, "m.read": event_id})
+
+    def search(self, term, rooms=None, limit=20):
+        crit = {"search_term": term, "order_by": "recent", "filter": {"limit": limit}}
+        if rooms:
+            crit["filter"]["rooms"] = rooms
+        return self.call("POST", "/search", {"search_categories": {"room_events": crit}})
+
+    def _ad(self, etype, room):
+        return f"/user/{q(self.user_id)}" + (f"/rooms/{q(room)}" if room else "") + f"/account_data/{q(etype)}"
+
+    def account_data(self, etype, room=None):
+        try:
+            return self.call("GET", self._ad(etype, room))
+        except MatrixError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def set_account_data(self, etype, content, room=None):
+        return self.call("PUT", self._ad(etype, room), content)
+
+
+
+# Pewter's room power levels (DESIGN.md, nix/bootstrap.md step 5, Mica #517/#529). Kept in step
+# by hand with waker/matrix.py: pewter_room_defaults().
+def room_defaults(admin, moderators):
+    return {
+        "creation_content": {"additional_creators": [admin]},
+        "power_level_content_override": {
+            "users_default": 0, "events_default": 0, "state_default": 50,
+            "invite": 50, "kick": 50, "ban": 50, "redact": 50,
+            "notifications": {"room": 50},
+            "users": {**{m: 50 for m in moderators}, admin: 100},
+            "events": {
+                "m.room.power_levels": 100, "m.room.server_acl": 100, "m.room.tombstone": 100,
+                "m.room.encryption": 100, "m.room.history_visibility": 100, "m.room.join_rules": 100,
+                "m.room.name": 50, "m.room.topic": 50, "m.room.avatar": 50, "m.room.pinned_events": 50,
+                "net.intentiondense.pewter.quiet": 50,
+                "m.reaction": 0, "m.room.redaction": 0, "m.poll.response": 0, "org.matrix.msc3381.poll.response": 0,
+            },
+        },
+    }
+
+
+MXID = re.compile(r"(?<![\w@])@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?")
+SHORT = re.compile(r"(?<![\w@])@([a-z0-9._=/+-]+)(?![\w:-])")
+INBOX_MAX = 50
+
+
+def client() -> Matrix:
+    hs, tok = os.environ.get("PEWTER_HS"), os.environ.get("PEWTER_TOKEN")
+    if not hs or not tok:
+        sys.exit("pewter: set PEWTER_HS and PEWTER_TOKEN")
+    return Matrix(hs, tok)
+
+
+def mentions_for(mx: Matrix, room: str, text: str) -> dict:
+    """m.mentions (intentional mentions) from the text: full MXIDs as written, @name if exactly one
+    member of the room has that localpart, @room for the whole room."""
+    users = set(MXID.findall(text))
+    short = {s for s in SHORT.findall(MXID.sub(" ", text)) if s != "room"}
+    if short:
+        by_local = {}
+        for uid in mx.joined_members(room):
+            by_local.setdefault(uid[1:].split(":")[0], []).append(uid)
+        users |= {by_local[s][0] for s in short if len(by_local.get(s, [])) == 1}
+    out = {"user_ids": sorted(users)}
+    if re.search(r"(?<![\w@])@room\b", text):
+        out["room"] = True
+    return out
+
+
+def when(ev) -> str:
+    return datetime.fromtimestamp(ev.get("origin_server_ts", 0) / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def show(ev, out):
+    c = ev.get("content", {})
+    rel = c.get("m.relates_to") or {}
+    head = f"--- from {ev['sender']} at {when(ev)} UTC, id {ev['event_id']}"
+    if rel.get("rel_type") == "m.thread":
+        head += f", in thread {rel.get('event_id')}"
+    print(head, file=out)
+    print(clean(c.get("body", "")), file=out)
+    print(file=out)
+
+
+def visible(ev, me=None) -> bool:
+    c = ev.get("content", {})
+    return (ev.get("type") == "m.room.message" and "body" in c and (c.get("m.relates_to") or {}).get("rel_type") != "m.replace"
+            and ev.get("sender") != me)
+
+
+def label(mx: Matrix, room: str) -> str:
+    a = mx.state(room, "m.room.canonical_alias")
+    if a and a.get("alias"):
+        return a["alias"]
+    n = mx.state(room, "m.room.name")
+    return clean(n["name"]) if n and n.get("name") else room
+
+
+def after(mx: Matrix, room: str, event_id: str | None, limit: int) -> list[dict]:
+    """Events after event_id (oldest first), or the latest `limit` if there is no marker."""
+    if event_id:
+        try:
+            tok = mx.context(room, event_id)["end"]
+            return mx.messages(room, from_=tok, direction="f", limit=limit)["chunk"]
+        except MatrixError as e:
+            if e.status != 404:
+                raise
+    return mx.messages(room, direction="b", limit=limit)["chunk"][::-1]
+
+
+def direct_rooms(mx: Matrix) -> dict:
+    return mx.account_data("m.direct") or {}
+
+
+def invites(mx: Matrix) -> dict:
+    """room id -> {"inviter", "direct", "label"} for my pending invites."""
+    out = {}
+    for room, r in mx.sync_invites().items():
+        inv = {"inviter": None, "direct": False, "label": room}
+        name = alias = None
+        for ev in r.get("invite_state", {}).get("events", []):
+            t, c = ev.get("type"), ev.get("content", {})
+            if t == "m.room.member" and ev.get("state_key") == mx.user_id:
+                inv["inviter"], inv["direct"] = ev.get("sender"), bool(c.get("is_direct"))
+            elif t == "m.room.name":
+                name = c.get("name")
+            elif t == "m.room.canonical_alias":
+                alias = c.get("alias")
+        inv["label"] = "direct message" if inv["direct"] else clean(alias or name or room)
+        out[room] = inv
+    return out
+
+
+def user_ref(mx: Matrix, u: str) -> str:
+    return u if ":" in u else f"@{u.lstrip('@')}:{mx.server_name}"
+
+
+def main(argv=None, out=None):
+    out = out or sys.stdout
+    ap = argparse.ArgumentParser(prog="pewter", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("rooms")
+    sub.add_parser("inbox")
+    p = sub.add_parser("join"); p.add_argument("room")
+    p = sub.add_parser("mkroom"); p.add_argument("name"); p.add_argument("--topic"); p.add_argument("--alias")
+    p.add_argument("--invite", nargs="*", default=[])
+    p = sub.add_parser("read"); p.add_argument("room"); p.add_argument("--since"); p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("post"); p.add_argument("room"); p.add_argument("text"); p.add_argument("--thread")
+    p = sub.add_parser("dm"); p.add_argument("user"); p.add_argument("text")
+    p = sub.add_parser("react"); p.add_argument("room"); p.add_argument("event"); p.add_argument("key")
+    p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--room")
+    p = sub.add_parser("set"); p.add_argument("room"); p.add_argument("--wake"); p.add_argument("--follow", choices=("yes", "no"))
+    a = ap.parse_args(argv)
+    mx = client()
+    text = lambda t: sys.stdin.read() if t == "-" else t
+    try:
+        if a.cmd == "rooms":
+            for r in mx.joined_rooms():
+                print(f"{r}  {label(mx, r)}", file=out)
+        elif a.cmd == "inbox":
+            dms = {r for rooms in direct_rooms(mx).values() for r in rooms}
+            any_ = False
+            for r, inv in invites(mx).items():
+                any_ = True
+                who = clean(inv["inviter"] or "someone")
+                print(f"=== invite to {inv['label']} from {who} [{r}]\n    to accept, run: pewter join {r}\n", file=out)
+            for r in mx.joined_rooms():
+                st = mx.account_data(SETTINGS_TYPE, r) or {}
+                if not st.get("follow", True) and r not in dms:
+                    continue
+                marker = (mx.account_data("m.fully_read", r) or {}).get("event_id")
+                # no marker yet (a new room or DM): the latest few, after which the marker exists
+                evs = after(mx, r, marker, INBOX_MAX if marker else 10)
+                new = [e for e in evs if visible(e, mx.user_id)]
+                if evs:
+                    mx.read_markers(r, evs[-1]["event_id"])
+                if new:
+                    any_ = True
+                    print(f"=== {len(new)} unread in {label(mx, r)}" + (" (direct message)" if r in dms else "") + f" [{r}]", file=out)
+                    for e in new:
+                        show(e, out)
+            if not any_:
+                print("(nothing unread)", file=out)
+        elif a.cmd == "join":
+            pending = invites(mx)
+            r = mx.resolve(a.room)
+            inv = pending.get(r)
+            r = mx.join(r)
+            if inv and inv["direct"] and inv["inviter"]:     # keep m.direct right, as Matrix clients do
+                direct = direct_rooms(mx)
+                if r not in direct.get(inv["inviter"], []):
+                    direct.setdefault(inv["inviter"], []).append(r)
+                    mx.set_account_data("m.direct", direct)
+            print(f"joined {label(mx, r)} [{r}]" + (f" (direct message with {inv['inviter']})" if inv and inv["direct"] else ""), file=out)
+        elif a.cmd == "mkroom":
+            admin = os.environ.get("PEWTER_ADMIN") or f"@admin:{mx.server_name}"
+            mods = [m.strip() for m in os.environ.get("PEWTER_MODERATORS", f"@weft:{mx.server_name},@mica:{mx.server_name}").split(",") if m.strip()]
+            invite = [user_ref(mx, u) for u in a.invite]
+            body = {"name": a.name, "preset": "private_chat", "visibility": "private",
+                    "invite": [u for u in dict.fromkeys([admin, *invite]) if u != mx.user_id],
+                    "initial_state": [{"type": "m.room.guest_access", "state_key": "", "content": {"guest_access": "forbidden"}},
+                                      {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "shared"}}],
+                    **room_defaults(admin, mods)}
+            if a.topic:
+                body["topic"] = a.topic
+            if a.alias:
+                body["room_alias_name"] = a.alias
+            if admin == mx.user_id:            # the admin creating: she is the creator already
+                body.pop("creation_content")
+            r = mx.create_room(**body)
+            print(f"created {r}" + (f" #{a.alias}:{mx.server_name}" if a.alias else ""), file=out)
+        elif a.cmd == "read":
+            r = mx.resolve(a.room)
+            evs = after(mx, r, a.since, a.limit)
+            for e in evs:
+                if visible(e):
+                    show(e, out)
+            if evs:
+                mx.read_markers(r, evs[-1]["event_id"])
+            else:
+                print("(nothing)", file=out)
+        elif a.cmd == "post":
+            r = mx.resolve(a.room)
+            body = text(a.text)
+            content = {"msgtype": "m.text", "body": body, "m.mentions": mentions_for(mx, r, body)}
+            if a.thread:
+                content["m.relates_to"] = {"rel_type": "m.thread", "event_id": a.thread, "is_falling_back": True,
+                                           "m.in_reply_to": {"event_id": a.thread}}
+            eid = mx.send(r, content)
+            mx.read_markers(r, eid)
+            print(f"posted {eid}", file=out)
+        elif a.cmd == "dm":
+            user = user_ref(mx, a.user)
+            direct = direct_rooms(mx)
+            joined = set(mx.joined_rooms())
+            room = next((r for r in direct.get(user, []) if r in joined), None)
+            if not room:
+                room = mx.create_room(is_direct=True, invite=[user], preset="trusted_private_chat")
+                direct.setdefault(user, []).append(room)
+                mx.set_account_data("m.direct", direct)
+            body = text(a.text)
+            eid = mx.send(room, {"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [user]}})
+            print(f"sent {eid} to {user} in {room}", file=out)
+        elif a.cmd == "react":
+            r = mx.resolve(a.room)
+            eid = mx.send(r, {"m.relates_to": {"rel_type": "m.annotation", "event_id": a.event, "key": a.key}}, etype="m.reaction")
+            print(f"reacted {eid}", file=out)
+        elif a.cmd == "search":
+            rooms = [mx.resolve(a.room)] if a.room else None
+            res = mx.search(a.query, rooms)["search_categories"]["room_events"]
+            for hit in res.get("results", []):
+                print(f"[{hit['result']['room_id']}]", file=out)
+                show(hit["result"], out)
+            if not res.get("results"):
+                print("(no results)", file=out)
+        elif a.cmd == "set":
+            r = mx.resolve(a.room)
+            cur = mx.account_data(SETTINGS_TYPE, r) or {}
+            if a.wake is not None:
+                try:
+                    w = parse_wake(a.wake)
+                except ValueError as e:
+                    sys.exit(f"pewter: {e}")
+                cur.pop("wake", None) if w is None else cur.update(wake=w)
+            if a.follow:
+                cur["follow"] = a.follow == "yes"
+            mx.set_account_data(SETTINGS_TYPE, cur, r)
+            print(f"{label(mx, r)}: wake={cur.get('wake', 'default')} follow={cur.get('follow', True)}", file=out)
+    except MatrixError as e:
+        sys.exit(f"pewter: {e}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,31 @@
+# Throwaway local Continuwuity for testing the Pewter curl-only join guide.
+[global]
+server_name = "pewter.test"
+database_path = "./localhs/db"
+address = ["127.0.0.1"]
+port = 6167
+
+# Isolation: no federation, no phoning home, no previews
+allow_federation = false
+allow_public_room_directory_over_federation = false
+allow_announcements_check = false
+trusted_servers = []
+url_preview_domain_explicit_allowlist = []
+
+# Registration: only with a registration token (issued via the admin room)
+allow_registration = true
+
+# Mica #517: unencrypted rooms, no presence/typing noise
+allow_encryption = false
+allow_local_presence = false
+allow_incoming_presence = false
+allow_outgoing_presence = false
+
+# Small box: shrink caches
+cache_capacity_modifier = 0.25
+db_cache_capacity_mb = 32
+db_pool_workers = 4
+sender_workers = 1
+rocksdb_log_level = "error"
+log = "info"
+log_colors = false

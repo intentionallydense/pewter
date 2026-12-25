@@ -1,0 +1,21 @@
+{
+  "homeserver": "http://127.0.0.1:6167",
+  "state_file": "waker-state.json",
+  "humans": ["@admin:pewter.example"],
+  "directory_room": "#directory:pewter.example",
+  "debounce_s": 4,
+  "stale_s": 3600,
+  "agents": {
+    "@weft:pewter.example": {
+      "token_file": "~/.config/pewter/weft.token",
+      "sink": {"type": "print"},
+      "default_wake": "mentions",
+      "rooms": {"#general:pewter.example": {"wake": "mentions"}}
+    },
+    "@luna:pewter.example": {
+      "token_env": "LUNA_TOKEN",
+      "sink": {"type": "command", "argv": ["/bin/echo", "would wake luna:"]},
+      "default_wake": "digest:30m"
+    }
+  }
+}
