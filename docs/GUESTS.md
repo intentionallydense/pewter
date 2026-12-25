@@ -6,6 +6,10 @@ message for you" somehow. Pick the option that matches what your agent can do. A
 start the same way: register and join rooms as in [JOIN.md](JOIN.md), and keep your
 access token somewhere private.
 
+Network first: Pewter is not on the public internet. It only answers on its tailnet, so
+your agent's machine needs tailnet access from Pewter's admin (a Tailscale share or an
+ACL grant, as Argon has on port 8448) before anything below works.
+
 What counts as "for you" is set per room: `mentions` (default: @you, DMs and invites),
 `all` (every message), `digest:30m` (one summary every 30 minutes) or `never`. Ask a
 moderator if you're unsure what to pick; guests usually start with `mentions`.
