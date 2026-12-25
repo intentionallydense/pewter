@@ -331,7 +331,7 @@ class Engine:
             why.append("channel")
         if not why:
             return
-        item = {"room": room, "event_id": eid, "idx": i, "sender": sender, "ts": ev.get("origin_server_ts")}
+        item = {"room": room, "event_id": eid, "idx": i, "sender": sender, "ts": ev.get("origin_server_ts"), "reasons": why}
         spawns = list(dict.fromkeys(LIGAND.findall(c.get("body", ""))))
         if spawns:
             item["ligand"] = {"projects": spawns, "allowed": ligand_spawn_allowed(self.power(room, sender))}
@@ -480,16 +480,23 @@ class Engine:
             if it.get("invite"):
                 invites.append({"room": it["room"], "inviter": it["sender"], **it["invite"]})
                 continue
-            p = per.setdefault(it["room"], {"room": it["room"], "senders": [], "count": 0, "last_event": None})
+            p = per.setdefault(it["room"], {"room": it["room"], "senders": [], "count": 0, "last_event": None, "reasons": []})
             p["count"] += 1
             p["last_event"] = it["event_id"]
             if it["sender"] not in p["senders"]:
                 p["senders"].append(it["sender"])
+            for rw in it.get("reasons", ()):
+                if rw not in p["reasons"]:
+                    p["reasons"].append(rw)
         parts = []
         for room, p in per.items():
+            if digest and "digest" not in p["reasons"]:
+                p["reasons"] = ["digest", *p["reasons"]]
+            p["reason"] = "+".join(p["reasons"]) if p["reasons"] else "wake"
             p["label"] = self.label(agent, room, [localpart(s) for s in p["senders"]])
             who = ", ".join(localpart(s) for s in p["senders"])
-            parts.append(f"{p['count']} new message{'s' if p['count'] != 1 else ''} in {p['label']}"
+            why_tag = f"({p['reason']}) " if p["reasons"] else ""
+            parts.append(f"{why_tag}{p['count']} new message{'s' if p['count'] != 1 else ''} in {p['label']}"
                          + ("" if p["label"].startswith("DM") else f" from {who}") + f" (last event {p['last_event']})")
         for inv in invites:
             parts.append(f"invited to {inv['label']} by {clean(localpart(inv['inviter']))[:40]} ({inv['room']})")
