@@ -116,7 +116,7 @@
 
     var sender = detectStoredUserId();
     var serverName = serverFromMxid(sender) || window.location.host;
-    var adminId = '@admin:' + serverName;
+    var adminId = '@sylvia:' + serverName;
 
     if (!isDirect) {
       if (creationContent['m.federate'] === undefined) {
