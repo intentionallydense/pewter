@@ -48,7 +48,8 @@ def t3_text(job: dict) -> str:
         who = ", ".join(clean(s[1:].split(":", 1)[0])[:40] for s in r["senders"])
         label = clean(r.get("label") or r["room"])[:80]
         where = label if label.startswith("DM") else f"{label} from {who}"
-        parts.append(f"{r['count']} new message(s) in {where} (last {r['last_event']}). "
+        why = clean(str(r.get("reason") or ""))[:30]
+        parts.append(f"{'(' + why + ') ' if why else ''}{r['count']} new message(s) in {where} (last {r['last_event']}). "
                      f"Read with `pewter read {read_ref(r)} --unread`")
     for inv in job.get("invites", []):
         room = inv["room"] if SAFE_ROOM.match(inv["room"]) else "ROOM"

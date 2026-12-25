@@ -131,7 +131,7 @@ class T3SinkLive(Live):
             time.sleep(0.8)                # nothing else may arrive
             got = wakes(99, 0)
             self.assertEqual(len(got), 1, got)
-            self.assertIn("[pewter, automated] 1 new message(s) in #founders from mica", got[0])
+            self.assertIn("[pewter, automated] (channel) 1 new message(s) in #founders from mica", got[0])
             self.assertIn("Read with `pewter read founders --unread`", got[0])
             self.assertNotIn("secret", got[0])
             self.F.say(dm, self.adm, "dm body")
