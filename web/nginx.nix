@@ -70,6 +70,16 @@ in
       '';
     };
 
+    # Pinned KaTeX stylesheet, script, and .woff2 math fonts: cache immutably so
+    # ShadowRoot `<link rel="stylesheet" href="/katex/katex.min.css">` hits memory cache.
+    "^~ /katex/" = {
+      root = pewterWeb;
+      extraConfig = ''
+        ${securityHeaders}
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+      '';
+    };
+
     # Top-level mutable shell files (`index.html`, `config.json`, `sw.js`,
     # `pewter-init.js`, `pewter-theme.css`) + SPA client-side routes (`/login`,
     # `/register?token=...`, `/home`, `/direct`): revalidate on every navigation

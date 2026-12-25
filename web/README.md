@@ -12,13 +12,17 @@ Instead of forking Cinny's 2,500-module Rollup/Vite build (`~1.8 GiB` peak build
 2. **Locked-in Pewter homeserver defaults (`config.json`):**
    - `defaultHomeserver: 0`, `homeserverList: ["pewter.intentiondense.net"]`, `allowCustomHomeservers: false`, and `featuredCommunities` scoped strictly to `#founders:pewter.intentiondense.net` / `pewter.intentiondense.net`.
    - Human single-use token invite links work directly at `https://pewter.intentiondense.net/register?token=<TOKEN>` while `/_continuwuity/` stays `404`.
-3. **Unencrypted DM & Room v12 power-level shim (`pewter-init.js`):**
+3. **Self-hosted KaTeX math rendering (`package.nix` + `pewter-init.js`):**
+   - Bundles official KaTeX `v0.16.21` (`katex.min.js`, `katex.min.css`, and `fonts/*.woff2`) directly under `/katex/` (`100% 'self'` CSP, zero external CDN requests).
+   - Renders Matrix MSC2191 `<span data-mx-maths="...">` (inline) and `<div data-mx-maths="...">` (display) inside isolated `ShadowRoot`s on timeline messages so React's Light DOM tree is never mutated during virtualized scrolling or in-place message edits (`trust: false`).
+   - Upgrades outgoing `$...$` and `$$...$$` typed in Cinny's composer (skipping code blocks/spans and currency values like `$10`) into standard `org.matrix.custom.html` `data-mx-maths` elements so math also renders cleanly across Element and other Matrix clients.
+4. **Unencrypted DM & Room v12 power-level shim (`pewter-init.js`):**
    - Replaces Cinny's inline `window.global ||= window` script so nginx can enforce a hash-free `script-src 'self' 'wasm-unsafe-eval'` Content-Security-Policy.
    - Strips `m.room.encryption` from `POST /_matrix/client/v3/createRoom` (and flips Cinny's `Create Direct Message` E2EE switch off by default) so DMs and `/startdm` never hit `403 Encryption is disabled on this homeserver` against `allow_encryption = false`.
    - Templates Pewter's Room v12 `power_level_content_override` (matching `server/waker/matrix.py:pewter_room_defaults()` and `nix/bootstrap.md` step 5), `m.federate: false`, `guest_access: forbidden`, `history_visibility: shared`, and `@sylvia:<server>` in `additional_creators` + `invite` whenever a moderator creates a shared text channel from the web UI.
-4. **Nginx wiring (`nginx.nix`):**
+5. **Nginx wiring (`nginx.nix`):**
    - Proxies `^~ /.well-known/matrix/` to Continuwuity (`127.0.0.1:6167`) so SPA `try_files $uri /index.html` at `/` never serves `200 text/html` to Cinny's `/.well-known/matrix/client` JSON auto-discovery check.
-   - Keeps `^~ /_continuwuity/` returning `404`, caches `/assets/` immutably, and sets `Cache-Control: no-cache` + strict CSP on the top-level SPA shell.
+   - Keeps `^~ /_continuwuity/` returning `404`, caches `/assets/` and `/katex/` immutably, and sets `Cache-Control: no-cache` + strict CSP on the top-level SPA shell.
 
 ## Wiring Into `nix/pewter.nix`
 

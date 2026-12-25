@@ -2,13 +2,15 @@
 # d5cc683 nixpkgs pin, pulled straight from cache.nixos.org with zero npm rebuild)
 # with:
 #   - Pewter (warm brushed-tin paper light) & Stannum (warm dark cast-pewter) themes
-#   - Unencrypted DM + Room v12 Pewter power-level/@admin co-creator shim (pewter-init.js)
+#   - Self-hosted KaTeX v0.16.21 (`data-mx-maths` + outgoing `$...$` / `$$...$$`, `'self'` CSP)
+#   - Unencrypted DM + Room v12 Pewter power-level/@sylvia co-creator shim (pewter-init.js)
 #   - Pewter config.json, PWA manifest.json, and ingot favicon.svg
 #   - Inline-<script>-free index.html for strict `script-src 'self' 'wasm-unsafe-eval'` CSP.
 {
   lib,
   stdenvNoCC,
   cinny-unwrapped,
+  fetchurl,
   python3,
   writeText,
   conf ? { },
@@ -18,6 +20,11 @@ let
   defaultConf = builtins.fromJSON (builtins.readFile ./config.json);
   mergedConf = lib.recursiveUpdate defaultConf conf;
   configFile = writeText "${pname}-config.json" (builtins.toJSON mergedConf);
+
+  katexTarball = fetchurl {
+    url = "https://github.com/KaTeX/KaTeX/releases/download/v0.16.21/katex.tar.gz";
+    hash = "sha256-9IR7r/rJmRWwzi//S8olwot6F8F09evtNrcXIhFdHkA=";
+  };
 in
 stdenvNoCC.mkDerivation {
   inherit pname;
@@ -35,6 +42,7 @@ stdenvNoCC.mkDerivation {
       --manifest "${./manifest.json}" \
       --favicon "${./favicon.svg}" \
       --init-js "${./pewter-init.js}" \
+      --katex-tarball "${katexTarball}" \
       --out "$out" \
       --symlink
 
@@ -42,7 +50,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   meta = (cinny-unwrapped.meta or { }) // {
-    description = "Pewter Matrix web client (Cinny with Pewter/Stannum themes & Room v12 shim)";
+    description = "Pewter Matrix web client (Cinny with Pewter/Stannum themes, KaTeX, & Room v12 shim)";
     homepage = "https://github.com/intentionallydense/pewter/tree/main/web";
   };
 }

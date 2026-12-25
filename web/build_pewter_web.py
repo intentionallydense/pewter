@@ -22,6 +22,7 @@ import argparse
 import re
 import shutil
 import sys
+import tarfile
 from pathlib import Path
 
 # 68 ordered folds `color` tokens (Background 5, Surface 5, SurfaceVariant 5,
@@ -114,7 +115,38 @@ body#appBody.dark-theme {{
 """
 
 
-def rewrite_index_html(src_html: str) -> str:
+def install_katex(tarball: Path, out: Path) -> None:
+    katex_dir = out / "katex"
+    if katex_dir.exists() or katex_dir.is_symlink():
+        if katex_dir.is_dir() and not katex_dir.is_symlink():
+            shutil.rmtree(katex_dir)
+        else:
+            katex_dir.unlink()
+    (katex_dir / "fonts").mkdir(parents=True, exist_ok=True)
+
+    wanted_files = {"katex/katex.min.js": katex_dir / "katex.min.js", "katex/katex.min.css": katex_dir / "katex.min.css"}
+    seen = set()
+    with tarfile.open(tarball, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            name = member.name.lstrip("./")
+            target = wanted_files.get(name)
+            if target is None and name.startswith("katex/fonts/"):
+                fname = Path(name).name
+                if fname and "/" not in fname and ".." not in fname:
+                    target = katex_dir / "fonts" / fname
+            if target is not None:
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    target.write_bytes(fobj.read())
+                    seen.add(name)
+    for req in wanted_files:
+        if req not in seen:
+            sys.exit(f"build_pewter_web: missing {req} in KaTeX tarball {tarball}")
+
+
+def rewrite_index_html(src_html: str, *, include_katex: bool = False) -> str:
     html = src_html
     html = re.sub(r"<title>[^<]*</title>", "<title>Pewter</title>", html, count=1)
     html = re.sub(r'<meta\s+name="name"\s+content="[^"]*"\s*/?>', '<meta name="name" content="Pewter" />', html)
@@ -145,15 +177,16 @@ def rewrite_index_html(src_html: str) -> str:
     )
     # Remove Cinny's inline `window.global ||= window;` script (now inside /pewter-init.js)
     html = re.sub(r"<script>\s*window\.global\s*\|\|=\s*window;\s*</script>", "", html)
-    # Inject /pewter-init.js BEFORE Cinny's module bundle and /pewter-theme.css AFTER Cinny's CSS
+    # Inject KaTeX (optional), /pewter-theme.css, and /pewter-init.js
     if "/pewter-init.js" not in html or "/pewter-theme.css" not in html:
-        html = html.replace(
-            "</head>",
-            '    <link rel="stylesheet" href="/pewter-theme.css" />\n'
-            '    <script src="/pewter-init.js"></script>\n'
-            "  </head>",
-            1,
-        )
+        extra_head = ""
+        if include_katex:
+            extra_head += '    <link rel="stylesheet" href="/katex/katex.min.css" />\n'
+        extra_head += '    <link rel="stylesheet" href="/pewter-theme.css" />\n'
+        if include_katex:
+            extra_head += '    <script src="/katex/katex.min.js"></script>\n'
+        extra_head += '    <script src="/pewter-init.js"></script>\n'
+        html = html.replace("</head>", extra_head + "  </head>", 1)
     if "<script>" in html:
         sys.exit("build_pewter_web: unexpected remaining inline <script> in index.html")
     return html
@@ -166,6 +199,7 @@ def main() -> None:
     ap.add_argument("--manifest", type=Path, required=True)
     ap.add_argument("--favicon", type=Path, required=True)
     ap.add_argument("--init-js", type=Path, required=True)
+    ap.add_argument("--katex-tarball", type=Path, default=None)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--symlink", action="store_true", help="Symlink unchanged upstream assets (used in Nix)")
     args = ap.parse_args()
@@ -191,6 +225,9 @@ def main() -> None:
         else:
             shutil.copy2(item, dest)
 
+    if args.katex_tarball is not None:
+        install_katex(args.katex_tarball, out)
+
     var_names = extract_folds_var_names(src / "assets")
     (out / "pewter-theme.css").write_text(generate_theme_css(var_names), encoding="utf-8")
     shutil.copyfile(args.config, out / "config.json")
@@ -198,7 +235,10 @@ def main() -> None:
     shutil.copyfile(args.favicon, out / "favicon.svg")
     shutil.copyfile(args.init_js, out / "pewter-init.js")
 
-    rewritten_html = rewrite_index_html((src / "index.html").read_text(encoding="utf-8"))
+    rewritten_html = rewrite_index_html(
+        (src / "index.html").read_text(encoding="utf-8"),
+        include_katex=args.katex_tarball is not None,
+    )
     (out / "index.html").write_text(rewritten_html, encoding="utf-8")
 
 

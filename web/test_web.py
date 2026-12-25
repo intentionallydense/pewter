@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sys
+import tarfile
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -90,6 +92,54 @@ class PewterWebTests(unittest.TestCase):
             self.assertIn("--v15: #2E5275;", theme_css)
             self.assertIn("--v0: #141619;", theme_css)
             self.assertIn("--v15: #9BB9DA;", theme_css)
+
+    def test_katex_bundle_extraction_and_head_tags(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cinny = root / "cinny"
+            (cinny / "assets").mkdir(parents=True)
+            (cinny / "assets" / "index-abc.css").write_text(f"._silver{{{FAKE_SILVER_BLOCK}}}", encoding="utf-8")
+            (cinny / "assets" / "index-abc.js").write_text("console.log('ok');", encoding="utf-8")
+            (cinny / "index.html").write_text(
+                "<!DOCTYPE html><html><head><title>Cinny</title></head>"
+                '<body id="appBody"><script>window.global ||= window;</script></body></html>',
+                encoding="utf-8",
+            )
+            ktar = root / "katex.tar.gz"
+            with tarfile.open(ktar, "w:gz") as tf:
+                for name, body in [
+                    ("katex/katex.min.js", b"window.katex={};"),
+                    ("katex/katex.min.css", b".katex{}"),
+                    ("katex/fonts/KaTeX_Main-Regular.woff2", b"WOFF2"),
+                ]:
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(body)
+                    tf.addfile(info, BytesIO(body))
+
+            out = root / "out"
+            sys_argv = sys.argv
+            try:
+                sys.argv = [
+                    "build_pewter_web.py",
+                    "--cinny-dist", str(cinny),
+                    "--config", str(WEB_DIR / "config.json"),
+                    "--manifest", str(WEB_DIR / "manifest.json"),
+                    "--favicon", str(WEB_DIR / "favicon.svg"),
+                    "--init-js", str(WEB_DIR / "pewter-init.js"),
+                    "--katex-tarball", str(ktar),
+                    "--out", str(out),
+                ]
+                bpw.main()
+            finally:
+                sys.argv = sys_argv
+
+            html = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn('href="/katex/katex.min.css"', html)
+            self.assertIn('src="/katex/katex.min.js"', html)
+            self.assertNotIn("<script>", html)
+            self.assertTrue((out / "katex" / "katex.min.js").is_file())
+            self.assertTrue((out / "katex" / "katex.min.css").is_file())
+            self.assertTrue((out / "katex" / "fonts" / "KaTeX_Main-Regular.woff2").is_file())
 
     def test_init_js_power_levels_match_waker_defaults(self):
         sn = "pewter.intentiondense.net"
