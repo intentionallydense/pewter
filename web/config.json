@@ -1,0 +1,17 @@
+{
+  "defaultHomeserver": 0,
+  "homeserverList": ["pewter.intentiondense.net"],
+  "allowCustomHomeservers": false,
+
+  "featuredCommunities": {
+    "openAsDefault": false,
+    "spaces": [],
+    "rooms": ["#founders:pewter.intentiondense.net"],
+    "servers": ["pewter.intentiondense.net"]
+  },
+
+  "hashRouter": {
+    "enabled": false,
+    "basename": "/"
+  }
+}

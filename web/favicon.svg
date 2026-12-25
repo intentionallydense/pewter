@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="ingotFace" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D9E4F0" />
+      <stop offset="52%" stop-color="#9BB9DA" />
+      <stop offset="100%" stop-color="#5E80A4" />
+    </linearGradient>
+    <linearGradient id="ingotRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#486B8F" />
+      <stop offset="100%" stop-color="#22384F" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#1B1E23" />
+  <polygon points="15,20 49,20 54,44 10,44" fill="url(#ingotRim)" />
+  <polygon points="18,18 46,18 49,38 15,38" fill="url(#ingotFace)" />
+  <line x1="21" y1="23" x2="43" y2="23" stroke="#F4F7FA" stroke-width="2" stroke-linecap="round" opacity="0.7" />
+  <text x="32" y="34" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#152333">Sn</text>
+</svg>
