@@ -146,6 +146,8 @@ class Engine:
         return (acfg.get("sink") or {}).get("type") != "webhook"
 
     def is_dm(self, agent: str, room: str) -> bool:
+        if (self.cfg["agents"].get(agent) or {}).get("observer"):
+            return False
         if room in self.s["agents"][agent]["direct"]:
             return True
         return self.s["members"].get(room) == 2 and room not in self.s["names"] and room not in self.s["aliases"]
@@ -207,6 +209,8 @@ class Engine:
         self._prune()
 
     def _invite(self, agent, room, r, now, initial):
+        if (self.cfg["agents"].get(agent) or {}).get("observer"):
+            return
         A = self.s["agents"][agent]
         if room in A["invites"]:
             return
