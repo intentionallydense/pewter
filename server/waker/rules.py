@@ -122,7 +122,8 @@ class Engine:
     # -- settings -------------------------------------------------------------------
 
     def setting(self, agent: str, room: str) -> str:
-        own = self.s["agents"][agent]["settings"].get(room, {}).get("wake")
+        obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
+        own = None if obs else self.s["agents"][agent]["settings"].get(room, {}).get("wake")
         if own:
             return own
         rooms = self.cfg["agents"][agent].get("rooms", {})
@@ -166,9 +167,11 @@ class Engine:
         things stand: history never wakes anyone."""
         A = self._agent(agent)
         initial = A["since"] is None
-        for ev in sync.get("account_data", {}).get("events", []):
-            if ev.get("type") == "m.direct":
-                A["direct"] = sorted({r for rooms in ev.get("content", {}).values() for r in rooms})
+        obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
+        if not obs:
+            for ev in sync.get("account_data", {}).get("events", []):
+                if ev.get("type") == "m.direct":
+                    A["direct"] = sorted({r for rooms in ev.get("content", {}).values() for r in rooms})
         rooms = sync.get("rooms", {})
         for room in [*rooms.get("join", {}), *rooms.get("leave", {})]:
             if room in A["invites"]:            # joined or rejected: a later re-invite is new again
@@ -185,15 +188,16 @@ class Engine:
                 if "state_key" in ev:
                     self._state(room, ev)
                 self._timeline(agent, room, ev, now, initial)
-            for ev in r.get("account_data", {}).get("events", []):
-                if ev.get("type") == "m.fully_read":
-                    self._read(agent, room, ev["content"].get("event_id"))
-                elif ev.get("type") == SETTINGS_TYPE:
-                    c = ev.get("content", {})
-                    try:
-                        A["settings"][room] = {"wake": parse_wake(c.get("wake")), "follow": c.get("follow", True)}
-                    except ValueError:
-                        pass        # a bad setting falls back to config; `pewter set` validates first
+            if not obs:
+                for ev in r.get("account_data", {}).get("events", []):
+                    if ev.get("type") == "m.fully_read":
+                        self._read(agent, room, ev["content"].get("event_id"))
+                    elif ev.get("type") == SETTINGS_TYPE:
+                        c = ev.get("content", {})
+                        try:
+                            A["settings"][room] = {"wake": parse_wake(c.get("wake")), "follow": c.get("follow", True)}
+                        except ValueError:
+                            pass        # a bad setting falls back to config; `pewter set` validates first
             for ev in r.get("ephemeral", {}).get("events", []):
                 if ev.get("type") == "m.receipt":
                     for eid, kinds in ev.get("content", {}).items():
