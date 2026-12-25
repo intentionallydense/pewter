@@ -32,7 +32,7 @@ from pathlib import Path
 
 from .matrix import Matrix, MatrixError
 from .rules import Engine
-from .sinks import SinkError, deliver
+from .sinks import SinkError, deliver, is_busy
 
 SYNC_FILTER = {"presence": {"not_types": ["*"]},
                "room": {"timeline": {"limit": 50}, "state": {"lazy_load_members": True}}}
@@ -89,9 +89,43 @@ class Waker:
     def tick(self):
         now = self.clock()
         with self.lock:
-            jobs = [(j, 0) for j in self.engine.due(now)]
-            if jobs:
+            candidates = self.engine.due_candidates(now)
+
+        ready_agents: set[str] = set()
+        fresh_markers: list[tuple[str, str, str]] = []
+        dirty = False
+
+        for agent, rooms in candidates:
+            sink_cfg = self.cfg["agents"][agent].get("sink", {"type": "print"})
+            if is_busy(sink_cfg):
+                with self.lock:
+                    if self.engine.defer_busy(agent, self.clock()):
+                        dirty = True
+                        continue
+            mx = self.clients.get(agent)
+            if mx is not None:
+                for r in rooms:
+                    try:
+                        acct = mx.account_data("m.fully_read", r)
+                    except (MatrixError, OSError, ValueError):
+                        acct = None
+                    eid = (acct or {}).get("event_id")
+                    if isinstance(eid, str) and eid:
+                        fresh_markers.append((agent, r, eid))
+            ready_agents.add(agent)
+
+        now = self.clock()
+        with self.lock:
+            for agent, r, eid in fresh_markers:
+                if self.engine.has_indexed_event(r, eid):
+                    self.engine._read(agent, r, eid)
+                elif self.engine.defer_for_sync(agent, now):
+                    ready_agents.discard(agent)
+                    dirty = True
+            jobs = [(j, 0) for j in self.engine.due(now, agents=ready_agents)] if ready_agents else []
+            if jobs or dirty:
                 self.save()
+
         jobs += [(j, n) for t, n, j in self.retry if t <= now]
         self.retry = [r for r in self.retry if r[0] > now]
         for job, n in jobs:

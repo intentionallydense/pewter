@@ -62,6 +62,43 @@ def t3_text(job: dict) -> str:
     return text
 
 
+def _t3_target(sink: dict) -> tuple[str, str] | None:
+    """Return (t3_bin, thread_id) if this sink targets a T3 thread and hold_while_busy is enabled."""
+    if not sink.get("hold_while_busy", True):
+        return None
+    kind = sink.get("type", "print")
+    if kind == "t3":
+        thread = sink.get("thread")
+        if isinstance(thread, str) and thread:
+            return (sink.get("bin", "t3"), thread)
+    elif kind == "command":
+        argv = sink.get("argv")
+        if (isinstance(argv, list) and len(argv) == 4 and all(isinstance(a, str) for a in argv)
+                and os.path.basename(argv[0]).startswith("t3") and argv[1:3] == ["thread", "send"] and argv[3]):
+            return (argv[0], argv[3])
+    return None
+
+
+def is_busy(sink: dict) -> bool:
+    """True if the target T3 thread is currently mid-turn (status == 'running', activeRunId set,
+    or waiting on an interactive prompt), so the waker should hold & coalesce rather than enqueueing
+    a stale wake behind the active turn. Fails open (False) on any error."""
+    target = _t3_target(sink)
+    if target is None:
+        return False
+    t3_bin, thread = target
+    try:
+        r = subprocess.run([t3_bin, "thread", "show", "--messages", "0", "--json", thread],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        if r.returncode != 0 or not r.stdout.strip():
+            return False
+        info = json.loads(r.stdout).get("thread") or {}
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return False
+    return bool(info.get("status") == "running" or info.get("activeRunId")
+                or (isinstance(info.get("pendingRequestCount"), int) and info["pendingRequestCount"] > 0))
+
+
 def deliver(sink: dict, job: dict, out=None) -> None:
     kind = sink.get("type", "print")
     if kind == "print":

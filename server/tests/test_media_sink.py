@@ -28,7 +28,15 @@ def tiny_png(w=3, h=2) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-FAKE_T3 = "import json, sys\nopen(sys.argv[1], 'a').write(json.dumps(sys.argv[2:]) + '\\n')\n"
+FAKE_T3 = (
+    "import json, os, pathlib, sys\n"
+    "if sys.argv[2:4] == ['thread', 'show']:\n"
+    "    st = os.environ.get('FAKE_T3_STATUS_FILE', '')\n"
+    "    status = pathlib.Path(st).read_text().strip() if st and os.path.exists(st) else 'idle'\n"
+    "    print(json.dumps({'thread': {'status': status, 'activeRunId': 'run:1' if status == 'running' else None, 'pendingRequestCount': 0}}))\n"
+    "else:\n"
+    "    open(sys.argv[1], 'a').write(json.dumps(sys.argv[2:]) + '\\n')\n"
+)
 
 
 class T3Text(unittest.TestCase):
@@ -134,6 +142,70 @@ class T3SinkLive(Live):
             self.assertIn(f"`pewter read {dm} --unread`", got[1])
             self.assertIn("in #general from admin", got[1])
             self.assertNotIn("dm body", got[1])
+        finally:
+            w.stop()
+            t.join(5)
+
+    def test_busy_t3_holds_and_drops_already_read(self):
+        founders = self.F.create(self.adm, "Founders", "founders", invite=[self.weft, self.mica])
+        self.F.join(founders, self.weft)
+        self.F.join(founders, self.mica)
+        log, script = Path(self.tmp.name) / "argv.log", Path(self.tmp.name) / "t3.py"
+        status_file = Path(self.tmp.name) / "t3-status"
+        status_file.write_text("running")
+        script.write_text(FAKE_T3)
+        wrapper = Path(self.tmp.name) / "t3"
+        wrapper.write_text(
+            f"#!/bin/sh\nexport FAKE_T3_STATUS_FILE={status_file}\nexec {sys.executable} {script} {log} \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        cfg = {
+            "homeserver": self.url,
+            "state_file": str(Path(self.tmp.name) / "state.json"),
+            "humans": [self.adm],
+            "debounce_s": 0.2,
+            "agents": {
+                self.weft: {
+                    "token_env": "T_WEFT",
+                    "sink": {"type": "t3", "thread": "TID", "bin": str(wrapper)},
+                    "default_wake": "mentions",
+                    "rooms": {founders: {"wake": "all"}},
+                }
+            },
+        }
+        with mock.patch.dict(os.environ, {"T_WEFT": self.tweft}):
+            w = Waker(cfg, out=io.StringIO())
+        t = threading.Thread(target=w.run, kwargs={"tick_s": 0.05, "timeout_ms": 400}, daemon=True)
+        t.start()
+        try:
+            time.sleep(0.8)
+            # 1. Message arrives while thread is running -> held, not enqueued
+            self.F.say(founders, self.adm, "first burst line")
+            time.sleep(0.8)
+            self.assertFalse(log.exists(), "must not wake while T3 thread is running")
+            # Agent reads it mid-turn via CLI -> when turn goes idle, stale wake is dropped completely!
+            self.cli(self.tweft, "read", founders, "--unread")
+            status_file.write_text("idle")
+            time.sleep(3.0)
+            self.assertFalse(log.exists(), "already-read message must not fire stale wake after turn finishes")
+
+            # 2. Two messages arrive while running; agent reads #1 mid-turn, #2 arrives just before idle ->
+            #    exactly ONE wake fires after idle with count=1 (only the still-unread message!).
+            status_file.write_text("running")
+            self.F.say(founders, self.adm, "msg A")
+            time.sleep(0.5)
+            self.cli(self.tweft, "read", founders, "--unread")
+            e2 = self.F.say(founders, self.adm, "msg B")
+            time.sleep(0.5)
+            self.assertFalse(log.exists())
+            status_file.write_text("idle")
+            end = time.monotonic() + 5.0
+            while time.monotonic() < end and not log.exists():
+                time.sleep(0.05)
+            self.assertTrue(log.exists())
+            lines = [json.loads(x)[3] for x in log.read_text().splitlines()]
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn(f"1 new message(s) in #founders from admin (last {e2['event_id']})", lines[0])
         finally:
             w.stop()
             t.join(5)

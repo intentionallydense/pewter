@@ -50,6 +50,7 @@ HOP_LIMIT = 3
 CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
 DEBOUNCE = 4.0
 MAX_DEBOUNCE = 30.0     # hard ceiling on sliding debounce + typing hold from first queued item
+MAX_BUSY_HOLD = 900.0   # hard ceiling on holding wakes while a target T3 thread is mid-turn (15 min)
 TYPING_TTL = 25.0       # Matrix typing notifications default to ~30s client timeout
 STALE_S = 3600          # older events never wake: backfill, imports with original timestamps, a waker back from a long outage
 KEEP_EVENTS = 5000
@@ -98,6 +99,7 @@ class Engine:
         self.humans = set(config.get("humans", []))
         self.debounce = float(config.get("debounce_s", DEBOUNCE))
         self.max_debounce = float(config.get("max_debounce_s", max(MAX_DEBOUNCE, self.debounce * 3)))
+        self.max_busy_hold = float(config.get("max_busy_hold_s", MAX_BUSY_HOLD))
         self.stale = float(config.get("stale_s", STALE_S))
         self.s = state or {}
         self._now = 0.0
@@ -379,11 +381,67 @@ class Engine:
                     return True
         return False
 
-    def due(self, now: float) -> list[dict]:
+    def due_candidates(self, now: float) -> list[tuple[str, list[str]]]:
+        """Agents with at least one wake slot whose deadline has arrived, plus the joined room IDs
+        referenced by those slots (for pre-flight sink-busy and live m.fully_read checks)."""
+        ready = []
+        for agent, A in self.s["agents"].items():
+            if agent not in self.cfg["agents"]:
+                continue
+            rooms = []
+            hit = False
+            for slot in ("pending", "digest"):
+                w = A[slot]
+                if not w or w["due"] > now:
+                    continue
+                if slot == "pending" and self._someone_typing(agent, w, now):
+                    w["due"] = min(w["created"] + self.max_debounce, now + min(self.debounce, 2.0))
+                    continue
+                hit = True
+                for it in w["items"]:
+                    if not it.get("invite") and it["room"] not in rooms:
+                        rooms.append(it["room"])
+            if hit:
+                ready.append((agent, rooms))
+        return ready
+
+    def defer_busy(self, agent: str, now: float, step_s: float = 2.5) -> bool:
+        """Push due wakes out by step_s while the target sink (e.g. a running T3 thread) is busy,
+        bounded by created + max_busy_hold so a wedged run cannot suppress wakes forever."""
+        A = self.s["agents"].get(agent)
+        if not A:
+            return False
+        deferred = False
+        for slot in ("pending", "digest"):
+            w = A[slot]
+            if w and w["due"] <= now and now < w["created"] + self.max_busy_hold:
+                w["due"] = min(w["created"] + self.max_busy_hold, now + step_s)
+                deferred = True
+        return deferred
+
+    def has_indexed_event(self, room: str, eid: str) -> bool:
+        return eid in self.s["idx"].get(room, {}).get("events", {})
+
+    def defer_for_sync(self, agent: str, now: float, step_s: float = 0.6) -> bool:
+        """If live m.fully_read points to a brand-new event that /sync hasn't delivered yet, wait
+        one brief tick so /sync ingests it in order before deciding whether items were read."""
+        A = self.s["agents"].get(agent)
+        if not A:
+            return False
+        waited = False
+        for slot in ("pending", "digest"):
+            w = A[slot]
+            if w and w["due"] <= now and not w.get("waited_sync"):
+                w["waited_sync"] = True
+                w["due"] = now + step_s
+                waited = True
+        return waited
+
+    def due(self, now: float, agents: set[str] | None = None) -> list[dict]:
         """Wakes to hand to sinks now. Applies typing holds, read markers, and rate-limit deferral."""
         out = []
         for agent, A in self.s["agents"].items():
-            if agent not in self.cfg["agents"]:
+            if agent not in self.cfg["agents"] or (agents is not None and agent not in agents):
                 continue
             for slot in ("pending", "digest"):
                 w = A[slot]
