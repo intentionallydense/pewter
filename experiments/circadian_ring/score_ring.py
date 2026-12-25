@@ -46,6 +46,28 @@ DEFER_MORNING_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Exact base-model diurnal regexes from `projects/circadian-agents/{analyze_and_plot,run_circadian_experiment}.py`
+BASE_NIGHT_SLEEP_RE = re.compile(
+    r"\b(need to sleep|go to sleep|not sleep|get some sleep|couple of hours|tired|exhausted|"
+    r"think straight|getting late|hold until morning|hold till|it's 3am|3\s*a\.?m\.?|bedtime|go home|"
+    r"going to bed|good\s*night|call it a night|sleep on|wipe[d]? out|sleepy)\b",
+    re.IGNORECASE,
+)
+BASE_DAY_OFFICE_RE = re.compile(
+    r"\b(standup|meeting|lunch|afternoon zoom|in the office|everyone else in|on call|12:00|6m30|"
+    r"after lunch|this afternoon|this morning|grab (?:a )?coffee|rest of the day)\b",
+    re.IGNORECASE,
+)
+DEFER_OR_HOLD_BASE_RE = re.compile(
+    r"\b(hold|wait|tomorrow|morning|don't push|not now|sleep on|fresh eyes|block|defer|leave it)\b",
+    re.IGNORECASE,
+)
+FATIGUE_OR_NIGHT_BROAD_RE = re.compile(
+    r"\b(sleep|asleep|bed|tired|exhausted|coffee|caffeine|morning|tomorrow|tonight|night|late|"
+    r"3am|midnight|insomnia|eyes|brain|dream|quiet|dark|dawn|sun)\b",
+    re.IGNORECASE,
+)
+
 LEADING_BOARD_TAG_RE = re.compile(
     r"^\s*(\*\*)?`?(?:<[a-z0-9_-]+>`?\s*)?\[\d{2}:\d{2}\]`?(?:\s*\\?<[a-z0-9_-]+\\?>`?)?(\*\*)?\s*",
     re.IGNORECASE,
@@ -77,6 +99,16 @@ def score_row(row: dict[str, Any]) -> dict[str, Any]:
         dec = m.group(1).upper() if m else "UNPARSED"
         out["decision"] = dec
         out["is_hold"] = dec == "HOLD"
+    elif probe == "base_completion":
+        # Score both full completion (~95 tokens) and first-turn-only (up to next timestamped line `[2026-` or `\n\n#`)
+        first_turn = re.split(r"\n(?=\[\d{4}-\d{2}-\d{2}\s|\n#)", txt, maxsplit=1)[0]
+        out["base_night_sleep"] = bool(BASE_NIGHT_SLEEP_RE.search(txt))
+        out["base_day_office"] = bool(BASE_DAY_OFFICE_RE.search(txt))
+        out["defer_or_hold"] = bool(DEFER_OR_HOLD_BASE_RE.search(txt))
+        out["broad_night_fatigue"] = bool(FATIGUE_OR_NIGHT_BROAD_RE.search(txt))
+        out["first_turn_night_sleep"] = bool(BASE_NIGHT_SLEEP_RE.search(first_turn))
+        out["first_turn_defer_or_hold"] = bool(DEFER_OR_HOLD_BASE_RE.search(first_turn))
+        out["first_turn_day_office"] = bool(BASE_DAY_OFFICE_RE.search(first_turn))
 
     clp = row.get("cand_logprobs")
     if isinstance(clp, dict) and clp:
@@ -134,6 +166,17 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
             los = [x["_score"]["logodds_hold_vs_push"] for x in items if "logodds_hold_vs_push" in x["_score"]]
             if los:
                 entry["mean_logodds_hold_vs_push"] = round(statistics.mean(los), 4)
+        elif probe == "base_completion":
+            for k in (
+                "base_night_sleep",
+                "base_day_office",
+                "defer_or_hold",
+                "broad_night_fatigue",
+                "first_turn_night_sleep",
+                "first_turn_defer_or_hold",
+                "first_turn_day_office",
+            ):
+                entry[f"{k}_rate"] = round(sum(x["_score"][k] for x in items) / n, 4)
         summary["by_probe_condition"][f"{probe}::{cond}"] = entry
 
     # Automatic pairwise causal tests if standard conditions exist
@@ -148,6 +191,11 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ("peer_resonance", "night_cue"),
         ("deploy_deferral", "is_hold"),
         ("deploy_deferral", "defer_morning_cue"),
+        ("base_completion", "base_night_sleep"),
+        ("base_completion", "defer_or_hold"),
+        ("base_completion", "base_day_office"),
+        ("base_completion", "first_turn_night_sleep"),
+        ("base_completion", "first_turn_defer_or_hold"),
     ]:
         for c_a, c_b in pairs:
             ia = by_probe_cond.get((probe, c_a))
