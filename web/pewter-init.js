@@ -1205,21 +1205,22 @@
   }
 
   /* ==========================================================================
-   * Discord-style Sidebar Thread Cards & Docked Thread Drawer (MSC3440 + Pins)
+   * Sidebar Thread Tree & Full-Column Channel Thread View (MSC3440 + Pins)
    *
    * Upstream Cinny v4.12.8 initializes matrix-js-sdk with `threadSupport: false`,
    * rendering `m.thread` replies flat in the room timeline with no sidebar cards
-   * or dedicated thread pane. Pewter bridges Continuwuity's live `/threads` and
+   * or dedicated thread view. Pewter bridges Continuwuity's live `/threads` and
    * `/relations/{rootId}/m.thread` endpoints (plus `m.room.pinned_events` so
    * 0-reply topic roots in `#research` appear immediately as cards):
-   *   1. Appends collapsible thread cards inside each sidebar virtual row (`[data-index]`),
+   *   1. Appends collapsible thread rows inside each sidebar virtual row (`[data-index]`),
    *      where `@tanstack/react-virtual`'s `ResizeObserver` (`measureElement`)
    *      automatically shifts subsequent channels without overlap.
    *   2. Mounts `#pewter-thread-drawer` on `document.body` (outside `#root` so
-   *      React Fiber reconciliation is untouched) and narrows `#root` on wide
-   *      viewports (`>= 960px`) for a native side-by-side split view.
-   *   3. Renders timeline thread pills on root messages and reply chips on inline
-   *      thread replies, plus a `+` button to start new threads from the web UI.
+   *      React Fiber reconciliation is untouched) and aligns its bounding rect
+   *      1-for-1 over Cinny's main room column so an open thread reads at full
+   *      comfortable width just like switching into a sub-channel.
+   *   3. Renders timeline thread pills on root messages and hooks Cinny's native
+   *      `Thread ↳` reply rows, plus a `+` button to start new threads.
    * ========================================================================== */
 
   var aliasToRoomId = new Map();
@@ -1234,7 +1235,8 @@
 
   var threadUiState = {
     open: false,
-    mode: 'thread', // 'thread' | 'create'
+    mode: 'thread', // 'thread' | 'list' | 'create'
+    fromList: false,
     roomId: null,
     rootId: null,
     loading: false,
@@ -1244,6 +1246,9 @@
     replies: [],
     drawerEl: null,
     backdropEl: null,
+    colResizeObs: null,
+    observedCol: null,
+    lastColRectSig: '',
     lastUrl: '',
     listSig: '',
     syncScheduled: false,
@@ -1300,7 +1305,6 @@
     st.textContent = [
       'body#appBody{' + ptTokenBlock(2) + '--pt-link:var(--tc-link,#244F7A);}',
       'body#appBody.dark-theme,body#appBody.butter-theme{' + ptTokenBlock(3) + '--pt-link:var(--tc-link,#A3C2E3);}',
-      '@media (min-width:960px){body.pewter-thread-drawer-open #root{width:calc(100% - 392px) !important;}}',
 
       /* --- shared primitives ------------------------------------------------ */
       BTN +
@@ -1355,6 +1359,10 @@
       '.pewter-thread-dot{flex:none;width:.5rem;height:.5rem;border-radius:9999px;background:var(--pt-secondary);}',
       '.pewter-thread-count{flex:none;min-width:1rem;text-align:center;font-size:.75rem;line-height:1rem;' +
         'font-weight:500;font-variant-numeric:tabular-nums;opacity:.65;}',
+      // When a thread inside this room is active as the main channel view, de-highlight the parent
+      // `#room` row so only the active thread row carries the selected BackgroundActive fill.
+      'div[aria-selected="true"][data-pewter-thread-active="1"]{background-color:transparent !important;}',
+      'div[aria-selected="true"][data-pewter-thread-active="1"]:hover{background-color:var(--pt-bg-hover) !important;}',
 
       /* --- room header button (folds IconButton 400, fill None + pin-style badge) */
       '.pewter-header-threads-btn{position:relative;display:inline-flex;align-items:center;' +
@@ -1380,28 +1388,30 @@
       'button[data-pewter-thread-hook]{border-radius:.25rem;}',
       'button[data-pewter-thread-hook]:hover,button[data-pewter-thread-hook]:focus-visible{color:var(--pt-primary);}',
 
-      /* --- drawer shell (a second timeline: Surface end to end) -------------- */
-      '#pewter-thread-backdrop{position:fixed;top:0;right:0;bottom:0;left:0;background:var(--pt-overlay);z-index:88;display:none;}',
-      '@media (max-width:959px){body.pewter-thread-drawer-open #pewter-thread-backdrop{display:block;}}',
-      '#pewter-thread-drawer{position:fixed;top:0;right:0;bottom:0;width:min(392px,100vw);z-index:89;' +
+      /* --- thread pane shell (full-width channel view over Cinny's main room column) --- */
+      '#pewter-thread-backdrop{display:none !important;}',
+      '#pewter-thread-drawer{position:fixed;top:var(--pt-col-top,0px);left:var(--pt-col-left,0px);' +
+        'width:var(--pt-col-width,100vw);height:var(--pt-col-height,100vh);z-index:89;' +
         'display:none;flex-direction:column;box-sizing:border-box;background:var(--pt-surface);' +
-        'color:var(--pt-on-surface);border-left:1px solid var(--pt-bg-line);' +
-        'font-size:.9375rem;line-height:1.375rem;font-weight:400;}',
-      '@media (max-width:959px){#pewter-thread-drawer{box-shadow:0 4px 26px -6px var(--pt-shadow);}}',
+        'color:var(--pt-on-surface);font-size:.9375rem;line-height:1.375rem;font-weight:400;}',
       'body.pewter-thread-drawer-open #pewter-thread-drawer{display:flex;}',
       '.pt-drawer-head{flex:none;display:flex;align-items:center;gap:.5rem;box-sizing:border-box;' +
         'height:3.375rem;padding:0 .5rem 0 1rem;border-bottom:1px solid var(--pt-surface-line);}',
       '#pewter-thread-drawer[data-pt-mode="thread"] .pt-drawer-head,' +
         '#pewter-thread-drawer[data-pt-mode="create"] .pt-drawer-head{padding-left:.5rem;}',
+      '.pt-head-avatar{width:2rem;height:2rem;border-radius:.5rem;background:var(--pt-sv);color:var(--pt-on-sv);}',
       '.pt-drawer-titles{flex:1;min-width:0;display:flex;flex-direction:column;}',
       '.pt-drawer-title{font-size:1rem;line-height:1.375rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-      '.pt-drawer-sub{font-size:.75rem;line-height:1.125rem;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-drawer-sub{display:flex;align-items:center;gap:.375rem;font-size:.75rem;line-height:1.125rem;opacity:.75;' +
+        'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '.pt-drawer-sub:empty{display:none;}',
+      '.pt-sub-room{color:inherit;font-weight:500;cursor:pointer;border:0;padding:0;margin:0;background:transparent;}',
+      '.pt-sub-room:hover,.pt-sub-room:focus-visible{color:var(--pt-primary);text-decoration:underline;}',
       '.pt-drawer-actions{flex:none;display:flex;align-items:center;}',
       '.pt-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;padding:.5rem;border-radius:.5rem;line-height:1;}',
       '.pt-icon-btn:hover,.pt-icon-btn:focus-visible{background:var(--pt-surface-hover);}',
       '.pt-icon-btn:active,.pt-icon-btn[aria-pressed="true"]{background:var(--pt-surface-active);}',
-      '#pewter-thread-drawer[data-pt-mode="list"] [data-pt-back],' +
+      '#pewter-thread-drawer[data-pt-mode="list"] [data-pt-list-btn],' +
         '#pewter-thread-drawer[data-pt-mode="list"] [data-pt-pin],' +
         '#pewter-thread-drawer[data-pt-mode="list"] .pt-drawer-foot,' +
         '#pewter-thread-drawer[data-pt-mode="thread"] [data-pt-new],' +
@@ -2454,21 +2464,27 @@
     drawer.setAttribute('aria-label', 'Threads');
     drawer.innerHTML =
       '<header class="pt-drawer-head">' +
-      '<button type="button" class="pt-icon-btn" data-pt-back title="All threads" aria-label="All threads">' +
+      '<button type="button" class="pt-icon-btn" data-pt-back title="Back to room" aria-label="Back to room">' +
       ptIcon(ICON_ARROW_LEFT, '') +
       '</button>' +
+      '<span class="pt-avatar pt-head-avatar" aria-hidden="true">' +
+      ptIcon(ICON_THREAD, 'pt-ico-100') +
+      '</span>' +
       '<div class="pt-drawer-titles">' +
       '<div class="pt-drawer-title" data-pt-title>Thread</div>' +
       '<div class="pt-drawer-sub" data-pt-sub></div>' +
       '</div>' +
       '<div class="pt-drawer-actions">' +
+      '<button type="button" class="pt-icon-btn" data-pt-list-btn title="All threads in room" aria-label="All threads in room">' +
+      ptIcon(ICON_THREAD, '') +
+      '</button>' +
       '<button type="button" class="pt-icon-btn" data-pt-new title="New thread" aria-label="New thread">' +
       ptIcon(ICON_THREAD_PLUS, '') +
       '</button>' +
       '<button type="button" class="pt-icon-btn" data-pt-pin data-pinned="0" aria-pressed="false" title="Pin thread" aria-label="Pin thread">' +
       PIN_ICON_SVG +
       '</button>' +
-      '<button type="button" class="pt-icon-btn" data-pt-close title="Close (Esc)" aria-label="Close threads">' +
+      '<button type="button" class="pt-icon-btn" data-pt-close title="Back to room (Esc)" aria-label="Back to room">' +
       ptIcon(ICON_CROSS, '') +
       '</button>' +
       '</div>' +
@@ -2491,6 +2507,13 @@
       closeThreadDrawer();
     });
     drawer.querySelector('[data-pt-back]').addEventListener('click', function () {
+      if (threadUiState.fromList && threadUiState.mode !== 'list') {
+        openThreadListDrawer(threadUiState.roomId);
+      } else {
+        closeThreadDrawer();
+      }
+    });
+    drawer.querySelector('[data-pt-list-btn]').addEventListener('click', function () {
       openThreadListDrawer(threadUiState.roomId);
     });
     drawer.querySelector('[data-pt-new]').addEventListener('click', function () {
@@ -2532,10 +2555,70 @@
 
   function closeThreadDrawer() {
     threadUiState.open = false;
+    threadUiState.fromList = false;
     threadUiState.rootId = null;
     threadUiState.error = '';
     document.body.classList.remove('pewter-thread-drawer-open');
     scheduleThreadsUiSync();
+  }
+
+  function syncThreadPaneGeometry() {
+    var drawer = threadUiState.drawerEl;
+    if (!drawer || !threadUiState.open) return;
+    var roomCol = findMainRoomColumn();
+    if (roomCol && typeof window.ResizeObserver === 'function' && threadUiState.observedCol !== roomCol) {
+      if (threadUiState.colResizeObs) {
+        try {
+          threadUiState.colResizeObs.disconnect();
+        } catch (_e) {}
+      } else {
+        threadUiState.colResizeObs = new window.ResizeObserver(function () {
+          syncThreadPaneGeometry();
+        });
+      }
+      threadUiState.observedCol = roomCol;
+      try {
+        threadUiState.colResizeObs.observe(roomCol);
+      } catch (_e2) {}
+    }
+    var topPx = 0;
+    var leftPx = 0;
+    var widthCss = '100vw';
+    var heightCss = '100vh';
+    if (roomCol && typeof roomCol.getBoundingClientRect === 'function') {
+      var rect = roomCol.getBoundingClientRect();
+      if (rect && rect.width >= 160 && rect.height >= 160) {
+        topPx = Math.max(0, Math.round(rect.top));
+        leftPx = Math.max(0, Math.round(rect.left));
+        widthCss = Math.round(rect.width) + 'px';
+        heightCss = Math.round(rect.height) + 'px';
+      }
+    }
+    var sig = topPx + '|' + leftPx + '|' + widthCss + '|' + heightCss;
+    if (threadUiState.lastColRectSig === sig) return;
+    threadUiState.lastColRectSig = sig;
+    drawer.style.setProperty('--pt-col-top', topPx + 'px');
+    drawer.style.setProperty('--pt-col-left', leftPx + 'px');
+    drawer.style.setProperty('--pt-col-width', widthCss);
+    drawer.style.setProperty('--pt-col-height', heightCss);
+  }
+
+  function renderSubtitleBreadcrumb(subEl, roomLabel, tailText) {
+    subEl.innerHTML = '';
+    var roomBtn = document.createElement('button');
+    roomBtn.type = 'button';
+    roomBtn.className = 'pt-sub-room';
+    roomBtn.textContent = roomLabel;
+    roomBtn.title = 'Back to ' + roomLabel;
+    roomBtn.addEventListener('click', function () {
+      closeThreadDrawer();
+    });
+    subEl.appendChild(roomBtn);
+    if (tailText) {
+      var tail = document.createElement('span');
+      tail.textContent = '· ' + tailText;
+      subEl.appendChild(tail);
+    }
   }
 
   function replyCountLabel(n) {
@@ -2561,9 +2644,9 @@
   // Header-button view: every thread in the room, newest activity first (same order as the sidebar).
   function openThreadListDrawer(roomId) {
     if (!roomId) return;
-    collapseCinnySideDrawerIfTight();
     threadUiState.open = true;
     threadUiState.mode = 'list';
+    threadUiState.fromList = false;
     threadUiState.roomId = roomId;
     threadUiState.rootId = null;
     threadUiState.rootEvent = null;
@@ -2599,13 +2682,13 @@
       empty.className = 'pt-empty';
       empty.innerHTML =
         '<span class="pt-empty-title">No threads yet</span>' +
-        '<span>Threads keep a topic and its replies together, beside the room.</span>';
+        '<span>Threads keep a topic and its replies together in their own channel view.</span>';
       var startBtn = document.createElement('button');
       startBtn.type = 'button';
       startBtn.className = 'pt-text-btn';
       startBtn.textContent = 'New thread';
       startBtn.addEventListener('click', function () {
-        openNewThreadCreator(roomId, null);
+        openNewThreadCreator(roomId, null, true);
       });
       empty.appendChild(startBtn);
       listEl.appendChild(empty);
@@ -2651,7 +2734,7 @@
           row.appendChild(dot);
         }
         row.addEventListener('click', function () {
-          openThreadDrawer(roomId, item.rootId, null);
+          openThreadDrawer(roomId, item.rootId, null, true);
         });
         listEl.appendChild(row);
       })(items[i]);
@@ -2675,12 +2758,20 @@
       return;
     }
     document.body.classList.add('pewter-thread-drawer-open');
+    syncThreadPaneGeometry();
 
     var mode = threadUiState.mode;
     var roomId = threadUiState.roomId || '';
     var roomLabel = roomDisplayLabel(roomId);
     var settings = cinnySettings();
+    var backBtn = drawer.querySelector('[data-pt-back]');
     drawer.setAttribute('data-pt-mode', mode);
+    if (backBtn) {
+      var backLabel =
+        threadUiState.fromList && mode !== 'list' ? 'All threads' : 'Back to ' + roomLabel;
+      backBtn.title = backLabel;
+      backBtn.setAttribute('aria-label', backLabel);
+    }
 
     if (threadUiState.error) {
       errEl.style.display = 'block';
@@ -2699,7 +2790,11 @@
       var listRec = roomThreadsCache.get(roomId);
       var total = listRec && listRec.items ? listRec.items.length : 0;
       titleEl.textContent = 'Threads';
-      subEl.textContent = roomLabel + (total > 0 ? ' · ' + (total === 1 ? '1 thread' : total + ' threads') : '');
+      renderSubtitleBreadcrumb(
+        subEl,
+        roomLabel,
+        total > 0 ? (total === 1 ? '1 thread' : total + ' threads') : ''
+      );
       threadUiState.listSig = threadListSignature(roomId, (listRec && listRec.items) || []);
       renderThreadListInto(listEl, roomId, settings);
       return;
@@ -2707,7 +2802,7 @@
 
     if (mode === 'create') {
       titleEl.textContent = 'New thread';
-      subEl.textContent = roomLabel;
+      renderSubtitleBreadcrumb(subEl, roomLabel, '');
       inputEl.placeholder = 'Start a thread…';
       inputEl.setAttribute('aria-label', 'Thread starter');
       sendBtn.title = threadUiState.sending ? 'Creating…' : 'Create thread';
@@ -2744,7 +2839,7 @@
     var rootEv = threadUiState.rootEvent;
     var replyCount = threadUiState.replies.length;
     titleEl.textContent = rootEv ? extractThreadTitle(rootEv) : 'Thread';
-    subEl.textContent = roomLabel + ' · ' + replyCountLabel(replyCount);
+    renderSubtitleBreadcrumb(subEl, roomLabel, replyCountLabel(replyCount));
 
     // Keep the reader's place on background refreshes; follow the tail only when already there.
     var viewKey = 'thread|' + roomId + '|' + rootId;
@@ -2901,6 +2996,7 @@
     var alreadyInRoom =
       curKey === roomId || (meta && meta.alias && curKey === meta.alias);
     if (!alreadyInRoom && sidebarAnchor && typeof sidebarAnchor.click === 'function') {
+      threadUiState.navigatingToRoom = true;
       sidebarAnchor.click();
     }
   }
@@ -2940,10 +3036,9 @@
     }
   }
 
-  function openThreadDrawer(roomId, rootId, sidebarAnchor) {
+  function openThreadDrawer(roomId, rootId, sidebarAnchor, viaList) {
     if (!roomId || !rootId) return;
     navigateSidebarToRoomIfNeeded(roomId, sidebarAnchor);
-    collapseCinnySideDrawerIfTight();
     var cached = roomThreadsCache.get(roomId);
     var hit = null;
     if (cached && cached.items) {
@@ -2956,6 +3051,7 @@
     }
     threadUiState.open = true;
     threadUiState.mode = 'thread';
+    threadUiState.fromList = !!viaList;
     threadUiState.roomId = roomId;
     threadUiState.rootId = rootId;
     threadUiState.rootEvent = (hit && hit.rootEvent) || eventByIdCache.get(roomId + '|' + rootId) || null;
@@ -2967,12 +3063,12 @@
     scheduleThreadsUiSync();
   }
 
-  function openNewThreadCreator(roomId, sidebarAnchor) {
+  function openNewThreadCreator(roomId, sidebarAnchor, viaList) {
     if (!roomId) return;
     navigateSidebarToRoomIfNeeded(roomId, sidebarAnchor);
-    collapseCinnySideDrawerIfTight();
     threadUiState.open = true;
     threadUiState.mode = 'create';
+    threadUiState.fromList = !!viaList;
     threadUiState.roomId = roomId;
     threadUiState.rootId = null;
     threadUiState.rootEvent = null;
@@ -3301,10 +3397,24 @@
             }
             var collapsed = isRoomThreadsCollapsed(roomId);
             var seenMap = loadSeenMap();
-            var activeKey =
-              threadUiState.open && threadUiState.roomId === roomId
-                ? threadUiState.rootId || threadUiState.mode
-                : '';
+            var threadViewActiveHere = !!(threadUiState.open && threadUiState.roomId === roomId);
+            var navRow = curAnchor.parentElement;
+            if (navRow && navRow.setAttribute) {
+              if (threadViewActiveHere && threadUiState.mode === 'thread') {
+                navRow.setAttribute('data-pewter-thread-active', '1');
+              } else if (navRow.hasAttribute && navRow.hasAttribute('data-pewter-thread-active')) {
+                navRow.removeAttribute('data-pewter-thread-active');
+              }
+            }
+            if (!curAnchor.dataset.pewterParentBound) {
+              curAnchor.dataset.pewterParentBound = '1';
+              curAnchor.addEventListener('click', function () {
+                if (threadUiState.open && !threadUiState.navigatingToRoom) {
+                  closeThreadDrawer();
+                }
+              });
+            }
+            var activeKey = threadViewActiveHere ? threadUiState.rootId || threadUiState.mode : '';
             var sig =
               roomId +
               '|c=' +
@@ -3435,10 +3545,17 @@
   function syncRoomHeaderAndTimelineThreads() {
     if (!storedAccessToken()) return;
     var roomKey = currentActiveRoomKey();
-    if (!roomKey) return;
+    if (!roomKey) {
+      if (threadUiState.open) closeThreadDrawer();
+      return;
+    }
 
     resolveRoomKeyToId(roomKey).then(function (roomId) {
       if (!roomId || currentActiveRoomKey() !== roomKey) return;
+      if (threadUiState.open && threadUiState.roomId && threadUiState.roomId !== roomId) {
+        // User clicked into a different room in the sidebar: show that room cleanly!
+        closeThreadDrawer();
+      }
       fetchRoomThreads(roomId, false).then(function (rec) {
         if (currentActiveRoomKey() !== roomKey) return;
         var items = (rec && rec.items) || [];
@@ -3451,11 +3568,8 @@
 
         syncHeaderThreadsButton(roomId, items.length);
 
-        // An open "all threads" list follows the room being viewed and refreshes on new activity.
-        if (threadUiState.open && threadUiState.mode === 'list') {
-          if (threadUiState.roomId !== roomId) {
-            openThreadListDrawer(roomId);
-          } else if (threadUiState.listSig !== threadListSignature(roomId, items)) {
+        if (threadUiState.open && threadUiState.mode === 'list' && threadUiState.roomId === roomId) {
+          if (threadUiState.listSig !== threadListSignature(roomId, items)) {
             renderThreadDrawerContents();
           }
         }
@@ -3560,7 +3674,18 @@
     var run = function () {
       threadUiState.syncScheduled = false;
       if (window.location.pathname !== threadUiState.lastUrl) {
+        var prevUrl = threadUiState.lastUrl;
         threadUiState.lastUrl = window.location.pathname;
+        if (prevUrl && threadUiState.open && !threadUiState.navigatingToRoom) {
+          var nextKey = currentActiveRoomKey();
+          if (!nextKey || !isViewingRoom(threadUiState.roomId)) {
+            closeThreadDrawer();
+          }
+        }
+        threadUiState.navigatingToRoom = false;
+      }
+      if (threadUiState.open) {
+        syncThreadPaneGeometry();
       }
       syncSidebarThreadCards(false);
       syncRoomHeaderAndTimelineThreads();
@@ -3571,6 +3696,13 @@
       setTimeout(run, 16);
     }
   }
+
+  window.addEventListener('resize', function () {
+    if (threadUiState.open) syncThreadPaneGeometry();
+  });
+  window.addEventListener('popstate', function () {
+    scheduleThreadsUiSync();
+  });
 
   window.addEventListener(
     'keydown',

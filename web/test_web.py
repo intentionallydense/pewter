@@ -161,6 +161,7 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("/_pewter/transcribe", init_js)
         self.assertIn("syncSidebarThreadCards", init_js)
         self.assertIn("pewter-thread-drawer", init_js)
+        self.assertIn("syncThreadPaneGeometry", init_js)
         self.assertIn("openThreadListDrawer", init_js)
         self.assertIn("sampleTimelineNameColors", init_js)
         self.assertIn("/relations/", init_js)
