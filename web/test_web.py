@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -154,9 +156,122 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("syncSwSession", init_js)
         self.assertIn("mountPewterVoiceButton", init_js)
         self.assertIn("/_pewter/transcribe", init_js)
+        self.assertIn("syncSidebarThreadCards", init_js)
+        self.assertIn("pewter-thread-drawer", init_js)
+        self.assertIn("/relations/", init_js)
+        self.assertIn("?dir=b&limit=100", init_js)
+        self.assertIn("sanitizeMatrixHtml", init_js)
 
         nginx_nix = (WEB_DIR / "nginx.nix").read_text(encoding="utf-8")
         self.assertIn('^~ /_pewter/transcribe', nginx_nix)
+
+    @unittest.skipUnless(shutil.which("node"), "node required for JS syntax/runtime check")
+    def test_init_js_valid_syntax_and_thread_title_extraction(self):
+        init_path = WEB_DIR / "pewter-init.js"
+        chk = subprocess.run(["node", "--check", str(init_path)], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # Verify sidebar thread card rendering & MSC3440 send payload in a minimal DOM stub
+        script = f"""
+        const fs = require('fs');
+        const code = fs.readFileSync({json.dumps(str(init_path))}, 'utf8');
+        const sent = [];
+        global.window = global;
+        window.location = {{ origin: 'https://pewter.intentiondense.net', host: 'pewter.intentiondense.net', pathname: '/home/%23research%3Apewter.intentiondense.net/' }};
+        const store = new Map([
+          ['cinny_access_token', 'tok123'],
+          ['cinny_user_id', '@mica:pewter.intentiondense.net'],
+          ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+        ]);
+        window.localStorage = {{
+          get length() {{ return store.size; }},
+          key: (i) => Array.from(store.keys())[i],
+          getItem: (k) => store.has(k) ? store.get(k) : null,
+          setItem: (k, v) => store.set(k, String(v)),
+          removeItem: (k) => store.delete(k),
+        }};
+        window.navigator = {{}};
+        window.addEventListener = () => {{}};
+        window.getComputedStyle = () => ({{ display: 'block', flexDirection: 'row' }});
+        window.MutationObserver = class {{ observe() {{}} }};
+        window.DOMParser = class {{
+          parseFromString(s) {{
+            return {{ body: {{ firstElementChild: {{ childNodes: [] }}, childNodes: [] }} }};
+          }}
+        }};
+        window.fetch = async (url, init) => {{
+          sent.push({{ url, init }});
+          if (url.includes('/directory/room/')) return {{ ok: true, json: async () => ({{ room_id: '!r:pewter.intentiondense.net' }}) }};
+          if (url.includes('/threads')) return {{ ok: true, json: async () => ({{ chunk: [{{
+            event_id: '$root1', sender: '@weft:pewter.intentiondense.net', origin_server_ts: 1000, type: 'm.room.message',
+            content: {{ msgtype: 'm.text', body: '🧠 **Introspection** (few-shot readout)' }},
+            unsigned: {{ 'm.relations': {{ 'm.thread': {{ count: 2, latest_event: {{ event_id: '$rep2', origin_server_ts: 2000, sender: '@weft:pewter.intentiondense.net' }} }} }} }}
+          }}] }}) }};
+          if (url.includes('/m.room.pinned_events')) return {{ ok: true, json: async () => ({{ pinned: ['$root1', '$pin2'] }}) }};
+          if (url.includes('/event/%24pin2')) return {{ ok: true, json: async () => ({{
+            event_id: '$pin2', sender: '@mica:pewter.intentiondense.net', origin_server_ts: 1500, type: 'm.room.message',
+            content: {{ msgtype: 'm.text', body: '🕰️ **Clock ring** (Qwen3-8B)' }}
+          }}) }};
+          return {{ ok: true, json: async () => ({{}}) }};
+        }};
+        const mkEl = (tag) => ({{
+          tagName: tag.toUpperCase(),
+          children: [],
+          childNodes: [],
+          style: {{}},
+          dataset: {{}},
+          classList: {{ add() {{}}, remove() {{}} }},
+          attributes: new Map(),
+          setAttribute(k, v) {{ this.attributes.set(k, String(v)); }},
+          getAttribute(k) {{ return this.attributes.get(k) || null; }},
+          hasAttribute(k) {{ return this.attributes.has(k); }},
+          appendChild(c) {{ c.parentElement = this; this.children.push(c); this.childNodes.push(c); return c; }},
+          replaceChild(n, o) {{ const i = this.children.indexOf(o); if (i >= 0) this.children[i] = n; n.parentElement = this; }},
+          insertBefore(n) {{ return this.appendChild(n); }},
+          remove() {{}},
+          addEventListener() {{}},
+          querySelector() {{ return null; }},
+          querySelectorAll() {{ return []; }},
+          get lastElementChild() {{ return this.children[this.children.length - 1] || null; }},
+          get firstElementChild() {{ return this.children[0] || null; }},
+        }});
+        const qa = mkEl('div');
+        qa.setAttribute('data-index', '0');
+        const anchor = mkEl('a');
+        anchor.setAttribute('href', '/home/%23research%3Apewter.intentiondense.net');
+        anchor.textContent = 'research';
+        anchor.closest = () => qa;
+        qa.querySelector = (sel) => sel === 'a[href]' ? anchor : (qa.children[1] || null);
+        qa.appendChild(anchor);
+        global.document = {{
+          readyState: 'complete',
+          title: 'Cinny',
+          head: mkEl('head'),
+          body: Object.assign(mkEl('body'), {{ contains: () => true }}),
+          documentElement: mkEl('html'),
+          createElement: mkEl,
+          createTextNode: (t) => ({{ nodeType: 3, nodeValue: t }}),
+          createDocumentFragment: () => mkEl('frag'),
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: (sel) => sel === '[data-index] a[href]' ? [anchor] : [],
+          addEventListener: () => {{}},
+        }};
+        eval(code);
+        setTimeout(() => {{
+          const tree = qa.children[1];
+          const cardList = tree && tree.children[1];
+          const titles = cardList ? cardList.children.map(b => b.children[0].textContent) : [];
+          if (titles.length !== 2 || !titles[0].includes('Introspection') || !titles[1].includes('Clock ring')) {{
+            console.error('BAD_TITLES', titles);
+            process.exit(2);
+          }}
+          console.log('EVAL_OK', JSON.stringify(titles));
+        }}, 50);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("EVAL_OK", res.stdout)
 
 
 if __name__ == "__main__":

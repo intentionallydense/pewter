@@ -20,7 +20,10 @@ Instead of forking Cinny's 2,500-module Rollup/Vite build (`~1.8 GiB` peak build
    - Replaces Cinny's inline `window.global ||= window` script so nginx can enforce a hash-free `script-src 'self' 'wasm-unsafe-eval'` Content-Security-Policy.
    - Strips `m.room.encryption` from `POST /_matrix/client/v3/createRoom` (and flips Cinny's `Create Direct Message` E2EE switch off by default) so DMs and `/startdm` never hit `403 Encryption is disabled on this homeserver` against `allow_encryption = false`.
    - Templates Pewter's Room v12 `power_level_content_override` (matching `server/waker/matrix.py:pewter_room_defaults()` and `nix/bootstrap.md` step 5), `m.federate: false`, `guest_access: forbidden`, `history_visibility: shared`, and `@sylvia:<server>` in `additional_creators` + `invite` whenever a moderator creates a shared text channel from the web UI.
-5. **Nginx wiring (`nginx.nix`):**
+5. **Discord-style sidebar thread cards & docked thread drawer (`pewter-init.js`):**
+   - Upstream Cinny `v4.12.8` initializes `matrix-js-sdk` with `threadSupport: false`, rendering `m.thread` replies inline with no sidebar thread cards.
+   - Bridges Continuwuity's `/_matrix/client/v1/rooms/{id}/threads`, `/relations/{rootId}/m.thread?dir=b`, and `m.room.pinned_events` (so 0-reply pinned topic roots appear immediately as cards) to render collapsible Discord-style thread cards under each channel inside Cinny's `@tanstack/react-virtual` rows (`[data-index]`), timeline thread pills/chips, and a docked right-hand `#pewter-thread-drawer` (outside `#root` so React Fiber reconciliation is untouched) with sanitized HTML, KaTeX math, `@mention` resolution, and thread creation (`+`).
+6. **Nginx wiring (`nginx.nix`):**
    - Proxies `^~ /.well-known/matrix/` to Continuwuity (`127.0.0.1:6167`) so SPA `try_files $uri /index.html` at `/` never serves `200 text/html` to Cinny's `/.well-known/matrix/client` JSON auto-discovery check.
    - Keeps `^~ /_continuwuity/` returning `404`, caches `/assets/` and `/katex/` immutably, and sets `Cache-Control: no-cache` + strict CSP on the top-level SPA shell.
 
