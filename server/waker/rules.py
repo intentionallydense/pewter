@@ -11,10 +11,12 @@ narrowest first:
 In a DM every message counts as addressed to you, so "mentions" there means everything.
 
 Guards:
-  - debounce: the first message opens a wake that is due DEBOUNCE s later; anything arriving
-    before it is delivered joins it.
-  - rate: at most RATE_N delivered wakes per agent per RATE_WINDOW s; the rest are held back
-    (counted, and the next wake says so). The messages are not lost: `pewter inbox` shows them.
+  - debounce: the first message opens a wake due DEBOUNCE s later; follow-up messages slide the
+    deadline out by DEBOUNCE s (and active `m.typing` by a human or current wake sender holds it)
+    up to MAX_DEBOUNCE s from the first message so human multi-line bursts coalesce cleanly.
+  - rate: at most RATE_N delivered wakes per agent per RATE_WINDOW s; excess wakes stay queued
+    until the oldest delivered timestamp ages out of RATE_WINDOW (coalescing any further arrivals
+    instead of dropping the wake; counted in `held_before`).
   - hops: a message by an agent carries hops = 1 + the larger of: the hops of the previous message
     in the same room and thread, and the hops of the last message that woke that agent anywhere
     (CARRY_S, so a chain moving between rooms or into DMs keeps counting; Mica #529 Q5). A
@@ -47,6 +49,8 @@ RATE_N, RATE_WINDOW = 6, 600
 HOP_LIMIT = 3
 CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
 DEBOUNCE = 4.0
+MAX_DEBOUNCE = 30.0     # hard ceiling on sliding debounce + typing hold from first queued item
+TYPING_TTL = 25.0       # Matrix typing notifications default to ~30s client timeout
 STALE_S = 3600          # older events never wake: backfill, imports with original timestamps, a waker back from a long outage
 KEEP_EVENTS = 5000
 CREATOR_PL = 1000       # room v12+: creators outrank every power level (they aren't in `users`)
@@ -93,12 +97,13 @@ class Engine:
         self.cfg = config
         self.humans = set(config.get("humans", []))
         self.debounce = float(config.get("debounce_s", DEBOUNCE))
+        self.max_debounce = float(config.get("max_debounce_s", max(MAX_DEBOUNCE, self.debounce * 3)))
         self.stale = float(config.get("stale_s", STALE_S))
         self.s = state or {}
         self._now = 0.0
         self.directory = config.get("directory_room")     # room id (the service resolves an alias)
         for k in ("idx", "hops", "ev_hops", "quiet", "names", "aliases", "power", "members", "creators",
-                  "kinds", "carry"):
+                  "kinds", "carry", "typing"):
             self.s.setdefault(k, {})
         self.s.setdefault("agents", {})
         for a in config["agents"]:
@@ -181,6 +186,12 @@ class Engine:
                         for k in ("m.read", "m.read.private"):
                             if agent in kinds.get(k, {}):
                                 self._read(agent, room, eid)
+                elif ev.get("type") == "m.typing":
+                    uids = [u for u in (ev.get("content", {}).get("user_ids") or []) if isinstance(u, str)]
+                    if uids:
+                        self.s["typing"][room] = {"users": uids, "at": now}
+                    else:
+                        self.s["typing"].pop(room, None)
         A["since"] = sync.get("next_batch", A["since"])
         self._prune()
 
@@ -211,6 +222,9 @@ class Engine:
                 "invite": {"label": label, "direct": direct}}
         if A["pending"] is None:
             A["pending"] = {"due": now + self.debounce, "items": [], "reasons": [], "created": now}
+        else:
+            slid = min(A["pending"]["created"] + self.max_debounce, now + self.debounce)
+            A["pending"]["due"] = max(A["pending"]["due"], slid)
         A["pending"]["items"].append(item)
         A["pending"]["reasons"] = list(dict.fromkeys(A["pending"]["reasons"] + ["invite"]))
 
@@ -290,9 +304,7 @@ class Engine:
         countable = (ev.get("type") == "m.room.message" and (c.get("m.relates_to") or {}).get("rel_type") != "m.replace"
                      and c.get("msgtype") != "m.notice" and "body" in c)
         hops = self._hops(room, ev) if countable else None
-        if sender == agent:                 # writing here means you've read up to here
-            A["read"][room] = max(A["read"].get(room, 0), i)
-            A["woken"][room] = max(A["woken"].get(room, 0), i)
+        if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
             return
         if initial:
             A["woken"][room] = max(A["woken"].get(room, 0), i)
@@ -330,6 +342,9 @@ class Engine:
         wait = int(setting[7:-1]) * 60 if slot == "digest" else self.debounce
         if A[slot] is None:
             A[slot] = {"due": now + wait, "items": [], "reasons": [], "created": now}
+        elif slot == "pending":
+            slid = min(A[slot]["created"] + self.max_debounce, now + wait)
+            A[slot]["due"] = max(A[slot]["due"], slid)
         A[slot]["items"].append(item)
         A[slot]["reasons"] = list(dict.fromkeys(A[slot]["reasons"] + why))
 
@@ -348,8 +363,24 @@ class Engine:
 
     # -- delivery ------------------------------------------------------------------------
 
+    def _someone_typing(self, agent: str, w: dict, now: float) -> bool:
+        """Hold a pending wake while a human or a sender already in this batch is actively typing
+        in one of the batch's rooms, capped at created + max_debounce."""
+        if now >= w["created"] + self.max_debounce:
+            return False
+        rooms = {it["room"] for it in w["items"] if not it.get("invite")}
+        senders = {it["sender"] for it in w["items"]}
+        for room in rooms:
+            t = self.s["typing"].get(room)
+            if not t or now - t.get("at", 0) > TYPING_TTL:
+                continue
+            for u in t.get("users", ()):
+                if u != agent and (u in senders or self.is_human(u)):
+                    return True
+        return False
+
     def due(self, now: float) -> list[dict]:
-        """Wakes to hand to sinks now. Applies read markers and the rate limit at delivery time."""
+        """Wakes to hand to sinks now. Applies typing holds, read markers, and rate-limit deferral."""
         out = []
         for agent, A in self.s["agents"].items():
             if agent not in self.cfg["agents"]:
@@ -358,16 +389,23 @@ class Engine:
                 w = A[slot]
                 if not w or w["due"] > now:
                     continue
-                A[slot] = None
                 items = [it for it in w["items"] if it.get("invite") or it["idx"] > A["read"].get(it["room"], 0)]
                 if not items:
+                    A[slot] = None
                     self._log(agent, now, "read", None, w["items"], w["reasons"])
+                    continue
+                if slot == "pending" and self._someone_typing(agent, w, now):
+                    w["items"] = items
+                    w["due"] = min(w["created"] + self.max_debounce, now + min(self.debounce, 2.0))
                     continue
                 A["delivered"] = [t for t in A["delivered"] if t > now - RATE_WINDOW]
                 if len(A["delivered"]) >= RATE_N:
+                    w["items"] = items
+                    w["due"] = A["delivered"][0] + RATE_WINDOW
                     A["held"] += 1
                     self._log(agent, now, "suppressed", "rate", items, w["reasons"])
                     continue
+                A[slot] = None
                 A["delivered"].append(now)
                 for it in items:
                     if not it.get("invite"):
@@ -424,6 +462,9 @@ class Engine:
         for who, c in list(self.s["carry"].items()):
             if c["at"] < self._now - CARRY_S:
                 del self.s["carry"][who]
+        for room, t in list(self.s["typing"].items()):
+            if t.get("at", 0) < self._now - TYPING_TTL:
+                del self.s["typing"][room]
         eh = self.s["ev_hops"]
         if len(eh) > KEEP_EVENTS:
             for eid in list(eh)[:len(eh) - KEEP_EVENTS]:

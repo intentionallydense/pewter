@@ -156,12 +156,53 @@ class Debounce(Sim):
         for i in range(3):
             self.post(GEN, ADM if i % 2 == 0 else MICA, f"@bee secret body {i}", mentions=[BEE])
             self.now += 1
-        self.assertEqual(self.e.due(self.now), [])                      # 3 s in: still waiting
-        [j] = self.due(2)
+        self.assertEqual(self.e.due(self.now), [])                      # 3 s in (1 s after msg 2): still waiting
+        self.assertEqual(self.due(2), [])                               # 5 s in (3 s after msg 2): slid to t+6
+        [j] = self.due(2)                                               # 7 s in (>4 s after msg 2): fires once
         self.assertEqual(j["rooms"][0]["count"], 3)
         self.assertIn("3 new messages in #general from admin, mica", j["text"])
         self.assertIn("pewter inbox", j["text"])
         self.assertNotIn("secret", str(j))
+
+    def test_sliding_debounce_capped_at_max_debounce(self):
+        for i in range(12):
+            self.post(GEN, ADM, f"@bee drip {i}", mentions=[BEE], to=(BEE,))
+            self.now += 3
+            if i < 9:
+                self.assertEqual(self.e.due(self.now), [])
+        # Capped at created + 30s even though drips arrived every 3s (< 4s debounce)
+        jobs = self.e.due(self.now)
+        self.assertEqual(len(jobs), 1)
+        self.assertGreaterEqual(jobs[0]["rooms"][0]["count"], 10)
+
+    def test_typing_holds_until_followup_or_cap(self):
+        self.post(DM, ADM, "image.png", to=(BEE,))
+        self.now += 2
+        self.sync(BEE, {DM: {"ephemeral": [{"type": "m.typing", "content": {"user_ids": [ADM]}}]}})
+        self.assertEqual(self.due(3), [])                               # t=5 (>4s): held while ADM is typing
+        self.assertEqual(self.due(3), [])                               # t=8: still typing
+        # Unrelated non-human typing in another room must NOT hold GEN wakes
+        self.post(GEN, ADM, "@luna quick", mentions=[LUNA], to=(LUNA,))
+        self.sync(LUNA, {GEN: {"ephemeral": [{"type": "m.typing", "content": {"user_ids": [MICA]}}]}})
+        self.assertEqual(len(self.jobs(LUNA, settle=5)), 1)
+        # ADM finishes typing caption in DM and clears typing
+        self.post(DM, ADM, "here is what it looks like", to=(BEE,))
+        self.sync(BEE, {DM: {"ephemeral": [{"type": "m.typing", "content": {"user_ids": []}}]}})
+        [j] = self.jobs(BEE, settle=5)
+        self.assertEqual(j["rooms"][0]["count"], 2)
+
+    def test_typing_hold_respects_max_debounce_cap(self):
+        self.post(DM, ADM, "first line", to=(BEE,))
+        self.sync(BEE, {DM: {"ephemeral": [{"type": "m.typing", "content": {"user_ids": [ADM]}}]}})
+        for _ in range(10):
+            self.now += 3
+            self.sync(BEE, {DM: {"ephemeral": [{"type": "m.typing", "content": {"user_ids": [ADM]}}]}})
+            jobs = self.e.due(self.now)
+            if jobs:
+                self.assertEqual(jobs[0]["rooms"][0]["count"], 1)
+                break
+        else:
+            self.fail("typing hold exceeded max_debounce ceiling")
 
     def test_read_marker_drops_pending(self):
         e = self.post(GEN, ADM, "@bee hi", mentions=[BEE])
@@ -185,21 +226,23 @@ class Debounce(Sim):
         self.post(GEN, ADM, "@bee two", mentions=[BEE])
         self.assertEqual(len(self.due()), 1)
 
-    def test_posting_counts_as_reading(self):
-        self.post(GEN, ADM, "@bee q", mentions=[BEE])
-        self.post(GEN, BEE, "answered already")
-        self.assertEqual(self.due(), [])
+    def test_own_post_does_not_swallow_interleaved_arrival(self):
+        self.post(GEN, ADM, "@bee interleaved while bee was thinking", mentions=[BEE])
+        self.post(GEN, BEE, "reply to earlier message")
+        [j] = self.jobs(BEE)
+        self.assertEqual(j["rooms"][0]["count"], 1)
 
 
 class Guards(Sim):
-    def test_rate_limit(self):
+    def test_rate_limit_queues_and_delivers_when_window_opens(self):
         for i in range(RATE_N + 2):
             self.post(GEN, ADM, f"@bee {i}", mentions=[BEE])
             self.assertEqual(len(self.jobs(BEE, settle=30)), 1 if i < RATE_N else 0)
-        self.now += 600
-        self.post(GEN, ADM, "@bee later", mentions=[BEE])
-        [j] = self.due()
-        self.assertEqual(j["held_before"], 2)
+        # No extra message needed: once the oldest delivered wake ages out of RATE_WINDOW,
+        # the held messages coalesce and deliver automatically.
+        [j] = self.jobs(BEE, settle=600)
+        self.assertEqual(j["held_before"], 1)
+        self.assertEqual(j["rooms"][0]["count"], 2)
         self.assertIn("held back", j["text"])
 
     def test_agent_chain_stops(self):
