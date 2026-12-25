@@ -152,6 +152,11 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("notifications: { room: 50 }", init_js)
         self.assertIn("fetchAuthenticatedBlobUrl", init_js)
         self.assertIn("syncSwSession", init_js)
+        self.assertIn("mountPewterVoiceButton", init_js)
+        self.assertIn("/_pewter/transcribe", init_js)
+
+        nginx_nix = (WEB_DIR / "nginx.nix").read_text(encoding="utf-8")
+        self.assertIn('^~ /_pewter/transcribe', nginx_nix)
 
 
 if __name__ == "__main__":

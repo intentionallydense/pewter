@@ -718,9 +718,394 @@
     }
   }
 
+  /* Voice-to-text dictation button in Cinny's RoomInput composer:
+   * Records compressed Opus/AAC audio via MediaRecorder, POSTs to `/_pewter/transcribe`
+   * with `Authorization: Bearer <cinny_access_token>`, and pastes the Whisper transcript
+   * into Slate's editable leaf so Slate's internal React state stays 100% in sync. */
+  var voiceState = {
+    mode: 'idle', // 'idle' | 'recording' | 'transcribing'
+    recorder: null,
+    stream: null,
+    chunks: [],
+    mimeType: '',
+    startedAt: 0,
+    timerId: null,
+    cancelled: false,
+    btn: null,
+    svgCls: '',
+  };
+
+  var MIC_PATHS =
+    '<rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8" fill="none"/>' +
+    '<path d="M5.5 10.5v.5a6.5 6.5 0 0 0 13 0v-.5M12 17.5V21M8.5 21h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
+  var STOP_PATHS = '<rect x="6" y="6" width="12" height="12" rx="2.5" fill="#E14B42"/>';
+  var SPIN_PATHS =
+    '<circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="34 18" fill="none">' +
+    '<animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="0.85s" repeatCount="indefinite"/>' +
+    '</circle>';
+
+  function pickRecorderMime() {
+    if (typeof window.MediaRecorder !== 'function') return '';
+    var prefs = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/mp4',
+      'audio/ogg;codecs=opus',
+      'audio/aac',
+    ];
+    if (typeof window.MediaRecorder.isTypeSupported === 'function') {
+      for (var i = 0; i < prefs.length; i += 1) {
+        if (window.MediaRecorder.isTypeSupported(prefs[i])) return prefs[i];
+      }
+    }
+    return '';
+  }
+
+  function showVoiceNotice(ed, message) {
+    var host = ed && ed.parentElement && ed.parentElement.parentElement && ed.parentElement.parentElement.parentElement;
+    if (!host) return;
+    var existing = host.querySelector('[data-pewter-voice-notice]');
+    if (existing) existing.remove();
+    var pill = document.createElement('div');
+    pill.setAttribute('data-pewter-voice-notice', '1');
+    pill.textContent = message;
+    pill.style.cssText =
+      'font-size:12px;line-height:1.35;padding:4px 10px;margin:0 0 6px 4px;' +
+      'border-radius:8px;opacity:0.92;display:inline-block;' +
+      'background:rgba(127,127,127,0.16);color:inherit;';
+    host.insertBefore(pill, host.firstChild);
+    setTimeout(function () {
+      if (pill.parentNode) pill.remove();
+    }, 3600);
+  }
+
+  function formatElapsed(ms) {
+    var total = Math.max(0, Math.floor(ms / 1000));
+    var m = Math.floor(total / 60);
+    var s = total % 60;
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  function updateVoiceButtonUi() {
+    var btn = voiceState.btn;
+    if (!btn) return;
+    var sc = voiceState.svgCls ? ' class="' + escapeHtml(voiceState.svgCls) + '"' : '';
+    if (voiceState.mode === 'recording') {
+      var elapsed = formatElapsed(Date.now() - voiceState.startedAt);
+      btn.setAttribute('aria-label', 'Stop voice dictation (' + elapsed + ')');
+      btn.setAttribute('title', 'Stop & transcribe (Esc to cancel)');
+      btn.disabled = false;
+      btn.style.width = 'auto';
+      btn.style.paddingLeft = '6px';
+      btn.style.paddingRight = '8px';
+      btn.style.gap = '4px';
+      btn.innerHTML =
+        '<svg' + sc + ' focusable="false" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+        STOP_PATHS +
+        '</svg>' +
+        '<span style="font-size:12px;font-variant-numeric:tabular-nums;color:#E14B42;font-weight:600;">' +
+        elapsed +
+        '</span>';
+    } else if (voiceState.mode === 'transcribing') {
+      btn.setAttribute('aria-label', 'Transcribing voice...');
+      btn.setAttribute('title', 'Transcribing with Whisper...');
+      btn.disabled = true;
+      btn.style.width = '';
+      btn.style.paddingLeft = '';
+      btn.style.paddingRight = '';
+      btn.style.gap = '';
+      btn.innerHTML =
+        '<svg' + sc + ' focusable="false" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+        SPIN_PATHS +
+        '</svg>';
+    } else {
+      btn.setAttribute('aria-label', 'Voice to text');
+      btn.setAttribute('title', 'Voice to text (click to dictate)');
+      btn.disabled = false;
+      btn.style.width = '';
+      btn.style.paddingLeft = '';
+      btn.style.paddingRight = '';
+      btn.style.gap = '';
+      btn.innerHTML =
+        '<svg' + sc + ' focusable="false" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+        MIC_PATHS +
+        '</svg>';
+    }
+  }
+
+  function releaseVoiceStream() {
+    if (voiceState.timerId) {
+      clearInterval(voiceState.timerId);
+      voiceState.timerId = null;
+    }
+    if (voiceState.stream) {
+      var tracks = voiceState.stream.getTracks ? voiceState.stream.getTracks() : [];
+      for (var i = 0; i < tracks.length; i += 1) {
+        try {
+          tracks[i].stop();
+        } catch (_e) {}
+      }
+      voiceState.stream = null;
+    }
+    voiceState.recorder = null;
+  }
+
+  function insertDictatedText(text) {
+    var trimmed = String(text || '').trim();
+    if (!trimmed) return;
+    var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+    if (!ed) return;
+
+    var existingStrings = ed.querySelectorAll('[data-slate-string]');
+    var existingText = '';
+    for (var i = 0; i < existingStrings.length; i += 1) {
+      existingText += existingStrings[i].textContent || '';
+    }
+    var needsSpace = existingText.length > 0 && !/\s$/.test(existingText);
+    var toInsert = (needsSpace ? ' ' : '') + trimmed;
+
+    ed.focus();
+    var leaves = ed.querySelectorAll('[data-slate-string], [data-slate-zero-width]');
+    if (leaves.length > 0 && window.getSelection && document.createRange) {
+      var leaf = leaves[leaves.length - 1];
+      var textNode = leaf.firstChild || leaf;
+      var isZero = leaf.hasAttribute('data-slate-zero-width');
+      var sel = window.getSelection();
+      var range = document.createRange();
+      try {
+        range.setStart(textNode, isZero ? 0 : (textNode.nodeValue ? textNode.nodeValue.length : 0));
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event('selectionchange'));
+      } catch (_e) {}
+    }
+
+    setTimeout(function () {
+      ed.focus();
+      var pasted = false;
+      try {
+        if (typeof window.DataTransfer === 'function' && typeof window.ClipboardEvent === 'function') {
+          var dt = new window.DataTransfer();
+          dt.setData('text/plain', toInsert);
+          var pasteEv = new window.ClipboardEvent('paste', {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: dt,
+          });
+          ed.dispatchEvent(pasteEv);
+          pasted = true;
+        }
+      } catch (_e) {
+        pasted = false;
+      }
+      if (!pasted && typeof document.execCommand === 'function') {
+        try {
+          document.execCommand('insertText', false, toInsert);
+        } catch (_e2) {}
+      }
+    }, 55);
+  }
+
+  function cancelVoiceRecording() {
+    if (voiceState.mode !== 'recording') return;
+    voiceState.cancelled = true;
+    try {
+      if (voiceState.recorder && voiceState.recorder.state !== 'inactive') {
+        voiceState.recorder.stop();
+      }
+    } catch (_e) {}
+    releaseVoiceStream();
+    voiceState.chunks = [];
+    voiceState.mode = 'idle';
+    updateVoiceButtonUi();
+  }
+
+  function startOrStopVoiceDictation(ed) {
+    if (voiceState.mode === 'transcribing') return;
+    if (voiceState.mode === 'recording') {
+      voiceState.cancelled = false;
+      try {
+        if (voiceState.recorder && voiceState.recorder.state !== 'inactive') {
+          voiceState.recorder.stop();
+          return;
+        }
+      } catch (_e) {}
+      releaseVoiceStream();
+      voiceState.mode = 'idle';
+      updateVoiceButtonUi();
+      return;
+    }
+
+    if (
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof window.MediaRecorder !== 'function'
+    ) {
+      showVoiceNotice(ed, 'Microphone recording is not available in this browser.');
+      return;
+    }
+    var tok = storedAccessToken();
+    if (!tok) {
+      showVoiceNotice(ed, 'Sign in first to use voice dictation.');
+      return;
+    }
+
+    navigator.mediaDevices
+      .getUserMedia({ audio: true })
+      .then(function (stream) {
+        var mime = pickRecorderMime();
+        var rec = mime ? new window.MediaRecorder(stream, { mimeType: mime }) : new window.MediaRecorder(stream);
+        voiceState.stream = stream;
+        voiceState.recorder = rec;
+        voiceState.chunks = [];
+        voiceState.mimeType = rec.mimeType || mime || 'audio/webm';
+        voiceState.startedAt = Date.now();
+        voiceState.cancelled = false;
+        voiceState.mode = 'recording';
+        updateVoiceButtonUi();
+
+        voiceState.timerId = setInterval(function () {
+          if (voiceState.mode === 'recording') updateVoiceButtonUi();
+        }, 500);
+
+        rec.addEventListener('dataavailable', function (e) {
+          if (e.data && e.data.size > 0) voiceState.chunks.push(e.data);
+        });
+
+        rec.addEventListener('stop', function () {
+          var wasCancelled = voiceState.cancelled;
+          var parts = voiceState.chunks.slice();
+          var ctype = voiceState.mimeType || 'audio/webm';
+          voiceState.chunks = [];
+          releaseVoiceStream();
+
+          if (wasCancelled || parts.length === 0) {
+            voiceState.mode = 'idle';
+            updateVoiceButtonUi();
+            return;
+          }
+
+          var blob = new Blob(parts, { type: ctype });
+          if (blob.size < 64) {
+            voiceState.mode = 'idle';
+            updateVoiceButtonUi();
+            return;
+          }
+
+          voiceState.mode = 'transcribing';
+          updateVoiceButtonUi();
+
+          var fetchFn = origFetch || window.fetch;
+          fetchFn
+            .call(window, '/_pewter/transcribe', {
+              method: 'POST',
+              headers: {
+                Authorization: 'Bearer ' + (storedAccessToken() || tok),
+                'Content-Type': ctype,
+              },
+              body: blob,
+            })
+            .then(function (res) {
+              return res
+                .json()
+                .catch(function () {
+                  return {};
+                })
+                .then(function (data) {
+                  if (!res.ok) {
+                    throw new Error(
+                      (data && data.error) ||
+                        (res.status === 404 || res.status === 502
+                          ? 'Whisper service not active on tin yet'
+                          : 'Transcription HTTP ' + res.status)
+                    );
+                  }
+                  return data;
+                });
+            })
+            .then(function (data) {
+              voiceState.mode = 'idle';
+              updateVoiceButtonUi();
+              var curEd = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]') || ed;
+              if (data && typeof data.text === 'string' && data.text.trim()) {
+                insertDictatedText(data.text);
+              } else {
+                showVoiceNotice(curEd, 'No speech heard.');
+              }
+            })
+            .catch(function (err) {
+              voiceState.mode = 'idle';
+              updateVoiceButtonUi();
+              var curEd = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]') || ed;
+              showVoiceNotice(curEd, (err && err.message) || 'Voice transcription failed.');
+            });
+        });
+
+        rec.start(250);
+      })
+      .catch(function (err) {
+        releaseVoiceStream();
+        voiceState.mode = 'idle';
+        updateVoiceButtonUi();
+        var msg =
+          err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')
+            ? 'Microphone permission denied.'
+            : 'Could not open microphone.';
+        showVoiceNotice(ed, msg);
+      });
+  }
+
+  window.addEventListener('keydown', function (ev) {
+    if (ev && ev.key === 'Escape' && voiceState.mode === 'recording') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelVoiceRecording();
+    }
+  }, true);
+
+  window.addEventListener('pagehide', function () {
+    cancelVoiceRecording();
+  });
+
+  function mountPewterVoiceButton() {
+    var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+    if (!ed) return;
+    var bar = ed.parentElement && ed.parentElement.parentElement;
+    if (!bar || !bar.children || bar.children.length < 3) return;
+    var rightCluster = bar.children[bar.children.length - 1];
+    if (!rightCluster || rightCluster.querySelector('[data-pewter-mic]')) return;
+
+    var sampleBtn = rightCluster.querySelector('button') || bar.querySelector('button');
+    var sampleSvg = sampleBtn ? sampleBtn.querySelector('svg') : null;
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('data-pewter-mic', '1');
+    if (sampleBtn && sampleBtn.className) {
+      btn.className = sampleBtn.className;
+    }
+    voiceState.svgCls = (sampleSvg && sampleSvg.getAttribute('class')) || '';
+    voiceState.btn = btn;
+    updateVoiceButtonUi();
+
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      startOrStopVoiceDictation(ed);
+    });
+
+    var sendBtn = rightCluster.lastElementChild;
+    if (sendBtn) {
+      rightCluster.insertBefore(btn, sendBtn);
+    } else {
+      rightCluster.appendChild(btn);
+    }
+  }
+
   function applyAll() {
     applyPewterBranding();
     renderPewterMath();
+    mountPewterVoiceButton();
   }
 
   if (document.readyState === 'loading') {

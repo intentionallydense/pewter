@@ -18,6 +18,7 @@
 {
   pewterWeb,
   upstream,
+  transcribeUpstream ? "http://127.0.0.1:6169",
 }:
 let
   # Zero inline <script>s (build_pewter_web.py moves `window.global ||= window` into
@@ -57,6 +58,17 @@ in
     "^~ /.well-known/matrix/" = {
       proxyPass = upstream;
       extraConfig = ''
+        add_header X-Content-Type-Options "nosniff" always;
+      '';
+    };
+
+    # Authenticated Whisper voice-to-text endpoint (`python3 -I -m waker.transcribe`),
+    # gated by Continuwuity `/_matrix/client/v3/account/whoami` Bearer verification.
+    "^~ /_pewter/transcribe" = {
+      proxyPass = transcribeUpstream;
+      extraConfig = ''
+        client_max_body_size 15m;
+        proxy_read_timeout 120s;
         add_header X-Content-Type-Options "nosniff" always;
       '';
     };
