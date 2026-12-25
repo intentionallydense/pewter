@@ -136,6 +136,15 @@ class Engine:
             return kind == "human"
         return user in self.humans
 
+    def _latch_until_read(self, agent: str) -> bool:
+        """Edge-trigger 1 wake per room until m.fully_read/m.receipt advances. Defaults to True for
+        local CLI/T3 agents (which update m.fully_read via `pewter read`/`inbox`), and False for
+        webhook agents (whose external /sync routines may not write Matrix read markers)."""
+        acfg = self.cfg["agents"].get(agent) or {}
+        if "latch_until_read" in acfg:
+            return bool(acfg["latch_until_read"])
+        return (acfg.get("sink") or {}).get("type") != "webhook"
+
     def is_dm(self, agent: str, room: str) -> bool:
         if room in self.s["agents"][agent]["direct"]:
             return True
@@ -313,7 +322,7 @@ class Engine:
             A["woken"][room] = max(A["woken"].get(room, 0), i)
             return
         if (not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room)
-                or A["woken"].get(room, 0) > A["read"].get(room, 0)):
+                or (self._latch_until_read(agent) and A["woken"].get(room, 0) > A["read"].get(room, 0))):
             return
         ts = ev.get("origin_server_ts")
         if ts is not None and ts / 1000 < now - self.stale:
@@ -449,7 +458,8 @@ class Engine:
                 w = A[slot]
                 if not w or w["due"] > now:
                     continue
-                items = [it for it in w["items"] if it.get("invite") or it["idx"] > A["read"].get(it["room"], 0)]
+                items = [it for it in w["items"]
+                         if (it["room"] in A["invites"] if it.get("invite") else it["idx"] > A["read"].get(it["room"], 0))]
                 if not items:
                     A[slot] = None
                     self._log(agent, now, "read", None, w["items"], w["reasons"])

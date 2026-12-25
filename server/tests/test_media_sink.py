@@ -1,5 +1,8 @@
-"""The t3 wake sink, and the CLI's media (send/fetch), read --unread and config file, against the
+"""The t3 and webhook wake sinks, and the CLI's media (send/fetch), read --unread and config file, against the
 fake homeserver."""
+import hashlib
+import hmac
+import http.server
 import io
 import json
 import os
@@ -209,6 +212,98 @@ class T3SinkLive(Live):
         finally:
             w.stop()
             t.join(5)
+
+
+class WebhookSinkTest(Live):
+    def test_webhook_bearer_hmac_privacy_and_repeated_wakes_without_read_markers(self):
+        received = []
+        status_to_return = [200]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                received.append({
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "raw": raw,
+                    "json": json.loads(raw.decode("utf-8")),
+                })
+                code = status_to_return[0]
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st.start()
+        try:
+            url_file = Path(self.tmp.name) / "wh_url"
+            tok_file = Path(self.tmp.name) / "wh_tok"
+            url_file.write_text(f"http://127.0.0.1:{port}/automations/webhook/test-id\n")
+            tok_file.write_text("Bearer crsr_secret_123\n")
+
+            # Refuse remote non-TLS http:// URLs so Bearer tokens cannot leak in cleartext
+            with self.assertRaises(sinks.SinkError):
+                sinks.deliver({"type": "webhook", "url": "http://example.com/hook", "token": "k"}, T3Text.JOB)
+
+            # End-to-end live waker for @argon-style webhook agent that never sends m.fully_read
+            house = self.F.create(self.adm, "House", "house", invite=[self.weft])
+            self.F.join(house, self.weft)
+            cfg = {
+                "homeserver": self.url,
+                "state_file": str(Path(self.tmp.name) / "wh-state.json"),
+                "humans": [self.adm],
+                "debounce_s": 0.2,
+                "agents": {
+                    self.weft: {
+                        "token_env": "T_WEFT",
+                        "sink": {"type": "webhook", "url_file": str(url_file), "token_file": str(tok_file)},
+                        "default_wake": "mentions",
+                    }
+                },
+            }
+            with mock.patch.dict(os.environ, {"T_WEFT": self.tweft}):
+                w = Waker(cfg, out=io.StringIO())
+            wt = threading.Thread(target=w.run, kwargs={"tick_s": 0.05, "timeout_ms": 400}, daemon=True)
+            wt.start()
+            try:
+                time.sleep(0.7)
+                self.F.say(house, self.adm, "hey @weft secret text 1", **{"m.mentions": {"user_ids": [self.weft]}})
+                end = time.monotonic() + 4.0
+                while time.monotonic() < end and len(received) < 1:
+                    time.sleep(0.05)
+                self.assertEqual(len(received), 1)
+                r1 = received[0]
+                self.assertEqual(r1["headers"]["authorization"], "Bearer crsr_secret_123")
+                expected_sig = "sha256=" + hmac.new(b"crsr_secret_123", r1["raw"], hashlib.sha256).hexdigest()
+                self.assertEqual(r1["headers"]["x-hub-signature-256"], expected_sig)
+                self.assertEqual(r1["json"], {
+                    "source": "pewter",
+                    "event": "mention",
+                    "events": ["mention"],
+                    "agent": self.weft,
+                })
+                self.assertNotIn("secret text", r1["raw"].decode("utf-8"))
+                self.assertNotIn("house", r1["raw"].decode("utf-8"))
+
+                # Second mention WITHOUT advancing m.fully_read must still fire for webhook sinks!
+                self.F.say(house, self.adm, "hey @weft again", **{"m.mentions": {"user_ids": [self.weft]}})
+                end = time.monotonic() + 4.0
+                while time.monotonic() < end and len(received) < 2:
+                    time.sleep(0.05)
+                self.assertEqual(len(received), 2)
+                self.assertEqual(received[1]["json"]["event"], "mention")
+            finally:
+                w.stop()
+                wt.join(5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class Media(Live):

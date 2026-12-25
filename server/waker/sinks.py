@@ -9,17 +9,29 @@ pointer-only line meant for the agent's turn.
                                                      `t3 thread send THREAD TEXT` (stdout dropped), the
                                                      same delivery as the letters-watch timer. Optional
                                                      "bin" (default "t3", looked up on PATH) and "timeout".
+  {"type": "webhook", "url_file": "...",             JSON POST to an HTTPS webhook (or loopback HTTP in
+   "token_file": "..."}                              tests) with Authorization: Bearer <key> and
+                                                     X-Hub-Signature-256 HMAC-SHA256. Also accepts
+                                                     url/url_env and token/token_env. Minimal pointer
+                                                     body by default (no room names or message text sent
+                                                     off-box); set "include_rooms": true for internal hooks.
 
 No shell: argv is run as a list, so a room name someone chose can't become shell syntax. Other
 sinks (ligand session, Antigravity) are configs of the command sink, or later their own class
 here."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from .rules import clean
 
@@ -128,5 +140,102 @@ def deliver(sink: dict, job: dict, out=None) -> None:
             raise SinkError(f"{argv[0]}: {e}") from None
         if r.returncode != 0:
             raise SinkError(f"{argv[0]} exited {r.returncode}: {r.stderr.strip()[:300]}")
+    elif kind == "webhook":
+        _deliver_webhook(sink, job)
     else:
         raise SinkError(f"unknown sink type {kind!r}")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({code})", headers, fp)
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirect)
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def _sink_secret(sink: dict, field: str) -> str | None:
+    env_name = sink.get(f"{field}_env")
+    if env_name:
+        if env_name not in os.environ:
+            raise SinkError(f"webhook sink {field}_env {env_name!r} is not set")
+        return os.environ[env_name].strip()
+    file_path = sink.get(f"{field}_file")
+    if file_path:
+        try:
+            return Path(os.path.expanduser(str(file_path))).read_text().strip()
+        except OSError as e:
+            raise SinkError(f"webhook sink {field}_file: {e}") from None
+    val = sink.get(field)
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def webhook_payload(job: dict, include_rooms: bool = False) -> dict:
+    """Minimal JSON body for external routine webhooks (no message bodies, and no room/sender
+    metadata unless include_rooms=True)."""
+    events: list[str] = []
+    for rw in job.get("reasons") or ():
+        if isinstance(rw, str) and rw and rw not in events:
+            events.append(rw)
+    for r in job.get("rooms") or ():
+        for rw in r.get("reasons") or ():
+            if isinstance(rw, str) and rw and rw not in events:
+                events.append(rw)
+    if job.get("invites") and "invite" not in events:
+        events.append("invite")
+    primary = events[0] if events else ("digest" if job.get("digest") else "wake")
+    body = {
+        "source": "pewter",
+        "event": primary,
+        "events": events or [primary],
+        "agent": job["agent"],
+    }
+    if include_rooms:
+        body["text"] = t3_text(job)
+        body["rooms"] = job.get("rooms", [])
+        if job.get("invites"):
+            body["invites"] = job["invites"]
+        if job.get("held_before"):
+            body["held_before"] = job["held_before"]
+    return body
+
+
+def _deliver_webhook(sink: dict, job: dict) -> None:
+    url = _sink_secret(sink, "url")
+    if not url:
+        raise SinkError("webhook sink needs url, url_file, or url_env")
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and (host in _LOOPBACK_HOSTS or sink.get("allow_http"))):
+        raise SinkError("webhook sink requires an https:// URL (or loopback http:// for local relays)")
+    token = _sink_secret(sink, "token")
+    if token and token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    raw = json.dumps(webhook_payload(job, include_rooms=bool(sink.get("include_rooms", False))),
+                     separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "pewter-waker/1.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        if sink.get("hmac", True):
+            sig = hmac.new(token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+            headers["X-Hub-Signature-256"] = f"sha256={sig}"
+    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+    try:
+        with _WEBHOOK_OPENER.open(req, timeout=sink.get("timeout", 15)) as resp:
+            status = getattr(resp, "status", 200)
+            resp.read(256)
+            if not 200 <= status < 300:
+                raise SinkError(f"webhook HTTP {status}")
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read(200).decode("utf-8", "replace").strip()
+        except OSError:
+            pass
+        raise SinkError(f"webhook HTTP {e.code}{': ' + detail if detail else ''}") from None
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        raise SinkError(f"webhook request failed: {e}") from None
