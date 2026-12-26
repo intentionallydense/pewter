@@ -982,9 +982,54 @@
     return cur.slice(-needle.length) === needle;
   }
 
-  function insertDictatedText(text) {
+  function submitActiveComposer() {
+    var threadInput = getActiveThreadInput();
+    if (threadInput) {
+      if (String(threadInput.value || '').trim()) {
+        submitThreadComposer();
+        return true;
+      }
+      return false;
+    }
+    var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+    if (!ed || !readActiveComposerText().trim()) return false;
+    var bar = ed.parentElement && ed.parentElement.parentElement;
+    var rightCluster =
+      bar && bar.children && bar.children.length >= 3 ? bar.children[bar.children.length - 1] : null;
+    var sendBtn = rightCluster && rightCluster.lastElementChild;
+    if (
+      sendBtn &&
+      sendBtn.tagName === 'BUTTON' &&
+      !sendBtn.hasAttribute('data-pewter-mic') &&
+      !sendBtn.disabled &&
+      typeof sendBtn.click === 'function'
+    ) {
+      sendBtn.click();
+      return true;
+    }
+    if (typeof window.KeyboardEvent === 'function') {
+      var nl = !!cinnySettings().enterForNewline;
+      var kev = new window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        ctrlKey: nl,
+        metaKey: nl,
+        bubbles: true,
+        cancelable: true,
+      });
+      ed.dispatchEvent(kev);
+      return true;
+    }
+    return false;
+  }
+
+  function insertDictatedText(text, opts) {
     var trimmed = String(text || '').trim();
     if (!trimmed) return false;
+    var shouldSubmit = !!(opts && opts.submit);
+    recordRecentLocalDictation(trimmed);
 
     var threadInput = getActiveThreadInput();
     if (threadInput) {
@@ -1009,6 +1054,9 @@
       try {
         threadInput.dispatchEvent(new Event('input', { bubbles: true }));
       } catch (_e2) {}
+      if (shouldSubmit) {
+        submitThreadComposer();
+      }
       return true;
     }
 
@@ -1040,7 +1088,7 @@
       } catch (_e) {}
     }
 
-    setTimeout(function () {
+    var pasteTimer = setTimeout(function () {
       ed.focus();
       var pasted = false;
       try {
@@ -1063,7 +1111,14 @@
           document.execCommand('insertText', false, toInsert);
         } catch (_e2) {}
       }
+      if (shouldSubmit) {
+        var sendTimer = setTimeout(function () {
+          submitActiveComposer();
+        }, 95);
+        if (sendTimer && typeof sendTimer.unref === 'function') sendTimer.unref();
+      }
     }, 55);
+    if (pasteTimer && typeof pasteTimer.unref === 'function') pasteTimer.unref();
     return true;
   }
 
@@ -1189,7 +1244,7 @@
               updateVoiceButtonUi();
               var curEd = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]') || ed;
               if (data && typeof data.text === 'string' && data.text.trim()) {
-                insertDictatedText(data.text);
+                insertDictatedText(data.text, { submit: true });
               } else {
                 showVoiceNotice(curEd, 'No speech heard.');
               }
@@ -1272,6 +1327,7 @@
    *   into the focused composer, or shows a 1-click `⌚ Insert` chip above the composer. */
   var DICTATE_AUTO_KEY = 'pewter_dictate_auto';
   var DICTATE_MAX_AGE_SEC = 35;
+  var DICTATE_RECENT_LOCAL_MS = 12000;
   var dictateFeedState = {
     running: false,
     inFlight: false,
@@ -1281,9 +1337,90 @@
     after: null,
     seenIds: [],
     seenSet: new Set(),
+    recentLocal: [],
     backoffMs: 1200,
     disabled: false,
   };
+
+  function recordRecentLocalDictation(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return;
+    var now = Date.now();
+    var keep = [];
+    for (var i = 0; i < dictateFeedState.recentLocal.length; i += 1) {
+      var entry = dictateFeedState.recentLocal[i];
+      if (now - entry.ts <= DICTATE_RECENT_LOCAL_MS && entry.text !== s) {
+        keep.push(entry);
+      }
+    }
+    keep.push({ text: s, ts: now });
+    if (keep.length > 16) keep = keep.slice(keep.length - 16);
+    dictateFeedState.recentLocal = keep;
+  }
+
+  // Capture local `⌘V` pastes and pre-Return composer inputs so when `germanium-paster`
+  // pastes at +0 ms and presses Return at +150 ms (clearing the composer before +380 ms),
+  // Pewter web recognizes the whisper was already sent and suppresses duplicate banners/sends.
+  document.addEventListener(
+    'paste',
+    function (ev) {
+      try {
+        var clip = ev && ev.clipboardData && ev.clipboardData.getData && ev.clipboardData.getData('text/plain');
+        if (clip) recordRecentLocalDictation(clip);
+      } catch (_e) {}
+      recordRecentLocalDictation(readActiveComposerText());
+    },
+    true
+  );
+
+  document.addEventListener(
+    'input',
+    function () {
+      recordRecentLocalDictation(readActiveComposerText());
+    },
+    true
+  );
+
+  document.addEventListener(
+    'keydown',
+    function (ev) {
+      if (ev && ev.key === 'Enter') {
+        recordRecentLocalDictation(readActiveComposerText());
+      }
+    },
+    true
+  );
+
+  function timelineRecentlyContainsText(snippet) {
+    var needle = String(snippet || '').replace(/\s+/g, ' ').trim();
+    if (!needle) return false;
+    var scope =
+      threadUiState && threadUiState.open && threadUiState.mode !== 'list' && threadUiState.drawerEl
+        ? threadUiState.drawerEl
+        : document.body;
+    if (!scope || typeof scope.querySelectorAll !== 'function') return false;
+    var nodes = scope.querySelectorAll('.pt-msg-body, [dir="auto"]');
+    var start = Math.max(0, nodes.length - 8);
+    for (var i = nodes.length - 1; i >= start; i -= 1) {
+      var txt = String((nodes[i] && nodes[i].textContent) || '').replace(/\s+/g, ' ').trim();
+      if (txt && txt === needle) return true;
+    }
+    return false;
+  }
+
+  function wasDictationAlreadyHandled(snippet) {
+    var needle = String(snippet || '').trim();
+    if (!needle) return false;
+    if (activeComposerContainsTail(needle)) return true;
+    var now = Date.now();
+    for (var i = dictateFeedState.recentLocal.length - 1; i >= 0; i -= 1) {
+      var entry = dictateFeedState.recentLocal[i];
+      if (now - entry.ts <= DICTATE_RECENT_LOCAL_MS && entry.text.slice(-needle.length) === needle) {
+        return true;
+      }
+    }
+    return timelineRecentlyContainsText(needle);
+  }
 
   function isDictateAutoEnabled() {
     try {
@@ -1369,27 +1506,38 @@
       return b;
     };
 
-    var insertBtn = mkChipBtn('Insert', true);
+    var sendChipBtn = mkChipBtn('Send', true);
+    sendChipBtn.setAttribute('data-pewter-dictate-send', '1');
+    sendChipBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dismissDictateBanners();
+      if (!wasDictationAlreadyHandled(text)) {
+        insertDictatedText(text, { submit: true });
+      }
+    });
+
+    var insertBtn = mkChipBtn('Insert', false);
     insertBtn.setAttribute('data-pewter-dictate-insert', '1');
     insertBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
       dismissDictateBanners();
       if (!activeComposerContainsTail(text)) {
-        insertDictatedText(text);
+        insertDictatedText(text, { submit: false });
       }
     });
 
     var autoBtn = mkChipBtn('Auto', false);
-    autoBtn.title = 'Auto-insert incoming Watch whispers in this browser';
+    autoBtn.title = 'Auto-send incoming Watch whispers in this browser';
     autoBtn.setAttribute('data-pewter-dictate-auto', '1');
     autoBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
       setDictateAutoEnabled(true);
       dismissDictateBanners();
-      if (!activeComposerContainsTail(text)) {
-        insertDictatedText(text);
+      if (!wasDictationAlreadyHandled(text)) {
+        insertDictatedText(text, { submit: true });
       }
     });
 
@@ -1404,6 +1552,7 @@
 
     bar.appendChild(badge);
     bar.appendChild(snippet);
+    bar.appendChild(sendChipBtn);
     bar.appendChild(insertBtn);
     bar.appendChild(autoBtn);
     bar.appendChild(closeBtn);
@@ -1428,20 +1577,15 @@
     if (ts > 0 && Date.now() / 1000 - ts > DICTATE_MAX_AGE_SEC) return;
 
     // Wait briefly so macOS `germanium-paster` (if active on this machine and focused on this tab)
-    // finishes its CGEvent ⌘V first; if the text is already at the tail of the composer, skip!
-    var delayMs = isDictateAutoEnabled() ? 320 : 360;
+    // finishes its CGEvent ⌘V (+0 ms) and Return (+150 ms) first; if already pasted/sent, skip!
+    var delayMs = isDictateAutoEnabled() ? 420 : 380;
     var h = setTimeout(function () {
-      if (activeComposerContainsTail(text)) {
+      if (wasDictationAlreadyHandled(text)) {
         dismissDictateBanners();
         return;
       }
       if (isDictateAutoEnabled()) {
-        if (insertDictatedText(text)) {
-          var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
-          if (ed && !getActiveThreadInput()) {
-            showVoiceNotice(ed, '⌚ Dictated from ' + (item.source || 'watch'));
-          }
-        }
+        insertDictatedText(text, { submit: true });
       } else {
         showDictateChip(item);
       }

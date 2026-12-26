@@ -433,11 +433,13 @@ class PewterWebTests(unittest.TestCase):
               }}) }};
             }}
             if (pollStep === 3) {{
-              // Simulate germanium-paster having ALREADY pasted 'already pasted by mac' into RoomInput!
-              slateLeaf.textContent = 'prefix already pasted by mac';
+              // Simulate germanium-paster having pasted AND pressed Return (so composer was already cleared,
+              // leaving only the capture-phase 'paste' event in recentLocal)!
+              docListeners['paste'].forEach(fn => fn({{ clipboardData: {{ getData: () => 'already pasted and sent by mac' }} }}));
+              slateLeaf.textContent = '';
               return {{ ok: true, status: 200, json: async () => ({{
                 epoch: 'ep1',
-                items: [{{ id: 'd2', seq: 12, text: 'already pasted by mac', source: 'watch', ts: nowSec }}],
+                items: [{{ id: 'd2', seq: 12, text: 'already pasted and sent by mac', source: 'watch', ts: nowSec }}],
                 next: 12,
               }}) }};
             }}
@@ -446,6 +448,7 @@ class PewterWebTests(unittest.TestCase):
           return {{ ok: true, status: 200, json: async () => ({{}}) }};
         }};
 
+        const docListeners = {{}};
         global.document = {{
           readyState: 'complete',
           visibilityState: 'visible',
@@ -462,7 +465,7 @@ class PewterWebTests(unittest.TestCase):
             return body.querySelector(sel);
           }},
           querySelectorAll: (sel) => body.querySelectorAll(sel),
-          addEventListener: () => {{}},
+          addEventListener: (ev, fn) => {{ (docListeners[ev] = docListeners[ev] || []).push(fn); }},
           dispatchEvent: () => true,
         }};
 
@@ -477,7 +480,7 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_SECOND_POLL', pollUrls);
             process.exit(3);
           }}
-          // Step 2 delivered d1 ('whispered from wrist') -> desktop chip existed until step 3's already-pasted item cleared banners & did NOT show a new chip for d2!
+          // Step 2 delivered d1 ('whispered from wrist') -> desktop chip existed until step 3's already-pasted-and-sent item cleared banners & did NOT show a ghost chip for d2!
           const bars = body.querySelectorAll('[data-pewter-dictate-bar]');
           if (bars.length !== 0) {{
             console.error('EXPECTED_DEDUP_TO_SUPPRESS_CHIP', bars.length);
@@ -485,7 +488,7 @@ class PewterWebTests(unittest.TestCase):
           }}
           console.log('DICTATE_FEED_OK', JSON.stringify(pollUrls.slice(0, 3)));
           process.exit(0);
-        }}, 550);
+        }}, 650);
         """
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)

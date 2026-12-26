@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, urlparse
 from pewter_dictate_paster import (
     DictatePoller,
     FatalAuthError,
+    MacHelperBackend,
+    build_arg_parser,
     login_device_token,
     read_token,
 )
@@ -194,6 +196,14 @@ class DictatePasterTests(unittest.TestCase):
             mode = stat.S_IMODE(os.stat(tf).st_mode)
             self.assertEqual(mode, 0o600)
             self.assertEqual(self.srv.login_calls[0]["initial_device_display_name"], "germanium-dictate-paster")
+
+    def test_after_arg_defaults_to_send_and_accepts_newline_or_none(self):
+        ap = build_arg_parser()
+        self.assertEqual(ap.parse_args([]).after, "send")
+        self.assertEqual(ap.parse_args(["--after", "newline"]).after, "newline")
+        self.assertEqual(ap.parse_args(["--after", "none"]).after, "none")
+        self.assertEqual(MacHelperBackend(after="send").after, "send")
+        self.assertEqual(MacHelperBackend(after="bogus").after, "none")
 
 
 if __name__ == "__main__":
