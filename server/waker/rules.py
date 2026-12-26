@@ -47,6 +47,7 @@ SETTINGS_TYPE = "net.intentiondense.pewter.wake"
 QUIET_TYPE = "net.intentiondense.pewter.quiet"
 RATE_N, RATE_WINDOW = 6, 600
 HOP_LIMIT = 3
+THREAD_S = 7 * 86400   # a thread the agent posted in stays "personal" for a week
 CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
 ROOM_HOP_S = 1800       # room/thread hop count resets after 30 min idle so rooms never wedge forever
 DEBOUNCE = 4.0
@@ -395,7 +396,11 @@ class Engine:
         countable = (ev.get("type") == "m.room.message" and (c.get("m.relates_to") or {}).get("rel_type") != "m.replace"
                      and c.get("msgtype") != "m.notice" and "body" in c)
         hops = self._hops(room, ev) if countable else None
+        rel = c.get("m.relates_to") or {}
+        thread = room + "|" + rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else None
         if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
+            if countable and thread:        # remember threads the agent has posted in (a human reply there is personal)
+                A.setdefault("threads", {})[thread] = now
             return
         if initial:
             A["read"][room] = max(A["read"].get(room, 0), i)
@@ -418,6 +423,8 @@ class Engine:
             why.append("mention")
         if self._room_mention(c) and self.is_human(sender) and not dm:
             why.append("room")
+        if thread and self.is_human(sender) and A.get("threads", {}).get(thread, -1e18) > now - THREAD_S:
+            why.append("thread")             # a person answering in a thread I'm part of (Sylvia waited 30 min, 12-26)
         if setting != "mentions" and not dm:
             why.append("channel")
         if not why:
@@ -432,7 +439,7 @@ class Engine:
             self._log(agent, now, "suppressed", "hops", [item], why)
             return
         # a mention, DM or @room is for the agent personally: wake now even in a digest room (Sylvia waited 30 min, 12-26)
-        personal = any(r in why for r in ("mention", "dm", "room"))
+        personal = any(r in why for r in ("mention", "dm", "room", "thread"))
         slot = "digest" if setting.startswith("digest:") and not personal else "pending"
         wait = int(setting[7:-1]) * 60 if slot == "digest" else self.debounce
         if A[slot] is None:

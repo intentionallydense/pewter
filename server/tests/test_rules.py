@@ -133,6 +133,21 @@ class Policy(Sim):
         self.assertFalse(j["digest"])
         self.assertIn("mention", j["reasons"])
 
+    def test_digest_room_reply_in_my_thread_wakes_now(self):
+        self.sync(BEE, {LAB: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "digest:30m"}}]}})
+        root = self.post(LAB, ADM, "topic")
+        mine = self.post(LAB, BEE, "my answer", thread=root["event_id"])
+        self.now += 3600; self.due()                       # flush anything queued so far
+        self.mark_read(BEE, LAB, mine)                     # the agent has read up to its own post
+        self.post(LAB, ADM, "follow-up question", thread=root["event_id"])
+        [j] = self.jobs(BEE, settle=10)
+        self.assertFalse(j["digest"])
+        self.assertIn("thread", j["reasons"])
+        last = self.post(LAB, ADM, "other topic")          # a thread I never posted in stays in the digest
+        self.mark_read(BEE, LAB, last)
+        self.post(LAB, ADM, "reply there", thread=last["event_id"])
+        self.assertEqual(self.jobs(BEE, settle=10), [])
+
     def test_never_wakes_on_edits_reactions_notices_own(self):
         e = self.post(GEN, ADM, "@bee typo", mentions=[BEE])
         self.due()
