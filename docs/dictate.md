@@ -46,8 +46,29 @@ Long-poll (simpler than SSE through nginx and on iOS background fetch).
 - nginx: new `^~ /_pewter/dictate` block, `client_max_body_size 15m`, `proxy_read_timeout 70s`,
   `proxy_buffering off` for the long-poll.
 
-## Paster behaviour (client side, Mica's call; noted so the wire fits)
-- germanium pastes only items whose `source` isn't `mac`, and only if they arrive within ~30 s of
-  `ts` (no surprise pastes after a long sleep).
-- Pasting at the cursor is outward-facing: a quick visible toast with the text, and a hotkey to
-  undo, are worth having.
+## Paster & client behaviour (implemented 2026-12-26)
+- **macOS (`clients/germanium-paster/`):**
+  - Run `clients/germanium-paster/install-on-germanium.sh` once on `germanium`: compiles the native
+    `mac_paster_helper` binary (floating top-right HUD toast + global `⌃⌥Z` undo hotkey + `⌘V`
+    synthesis with full multi-type clipboard save/restore), prompts once for Pewter credentials to
+    mint a dedicated `0600` device token (`germanium-dictate-paster`), and loads the LaunchAgent
+    (`net.intentiondense.pewter.dictate-paster`).
+  - Pastes only items whose `source` isn't `mac`, and only if they arrive within 30 s of `ts` (no
+    surprise pastes after sleep). Pressing `⌃⌥Z` within 2 minutes sends exact character backspaces
+    matching the pasted string.
+- **Pewter web (`web/pewter-init.js`):**
+  - Long-polls `/_pewter/dictate/events` while a room or thread composer is mounted and visible
+    (omits `after` on startup so history never replays).
+  - Waits ~350 ms to check whether `germanium-paster` already `⌘V`'d the phrase into the focused
+    composer (preventing double-paste on Mac). On iOS/touch devices (or when `Auto` is toggled on),
+    auto-inserts directly into the active channel or thread composer; on desktop with `Auto` off,
+    renders a 1-click `⌚ Insert` chip above the composer.
+- **Stannum Watch & iPhone (`personal-app/ios/`):**
+  - `TinWatch` (`WatchDictate.swift`, `DictateComplication.swift`, `WhisperDictateIntent`): records
+    16 kHz 16-bit mono LinearPCM `.wav` (`mode: .default`, preserving unvoiced whisper hiss), launchable
+    from `WatchHome`, the `Whisper dictate` Watch face complication (`tin://dictate`), or Action Button
+    / Shortcuts; double-tap thumb & finger stops and sends.
+  - `PersonalApp` (`DictateLink.swift`): stores a dedicated `stannum-iphone-dictate` Matrix device
+    token in iOS Keychain (`AfterFirstUnlockThisDeviceOnly` so background Watch transfers work while
+    locked), relays Watch `.wav` clips to `POST /_pewter/dictate`, copies non-empty text immediately
+    to `UIPasteboard.general`, and pushes tactile `.success` feedback + transcript preview back to the wrist.
