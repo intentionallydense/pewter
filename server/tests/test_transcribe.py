@@ -84,6 +84,18 @@ class TranscribeTests(Live):
         self.assertIn("limit", body["error"])
 
 
+class AudioCtxTests(unittest.TestCase):
+    def test_audio_ctx_scales_with_clip_and_is_clamped(self):
+        self.assertEqual(transcribe.audio_ctx_for(0.5), 384)
+        self.assertEqual(transcribe.audio_ctx_for(2.1), 384)
+        self.assertEqual(transcribe.audio_ctx_for(10.6), 704)
+        self.assertEqual(transcribe.audio_ctx_for(26.0), 1472)
+        self.assertEqual(transcribe.audio_ctx_for(60.0), 1500)
+        for s in (1, 5, 9.9, 20):
+            self.assertEqual(transcribe.audio_ctx_for(s) % 64 if transcribe.audio_ctx_for(s) < 1500 else 0, 0)
+            self.assertGreaterEqual(transcribe.audio_ctx_for(s), (s + 3) * 50)
+
+
 class DictateTests(TranscribeTests):
     """docs/dictate.md: POST /_pewter/dictate + long-poll GET /_pewter/dictate/events."""
 

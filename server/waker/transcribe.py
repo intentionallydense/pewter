@@ -68,6 +68,16 @@ def clean_transcript(raw: str) -> str:
     return joined
 
 
+def audio_ctx_for(seconds: float) -> int:
+    """Whisper encodes a padded 30 s window (1500 frames, 50/s) however short the clip, which is most of the
+    latency for a 2-5 s dictation. Encode only the clip plus 3 s of slack, rounded up to 64 frames, never below
+    384 (too small a context made whisper.cpp loop on a 10 s clip at -ac 512 in testing, 2026-12-26).
+    Measured on tin, small.en, 8 threads: 2.1 s clip 1.84 -> 1.08 s; 10.6 s clip 2.20 -> 1.73 s, same text."""
+    frames = int((seconds + 3.0) * 50)
+    frames = -(-frames // 64) * 64
+    return max(384, min(1500, frames))
+
+
 def run_whisper(audio_bytes: bytes, ext: str, model: Path, threads: int = 4, language: str = "en") -> str:
     if not model.is_file():
         raise RuntimeError(f"whisper model not found at {model}")
@@ -90,6 +100,9 @@ def run_whisper(audio_bytes: bytes, ext: str, model: Path, threads: int = 4, lan
             "whisper-cli", "-m", str(model), "-f", str(wav),
             "-t", str(threads), "-np", "-nt", "-otxt", "-of", str(out),
         ]
+        seconds = max(0.0, (wav.stat().st_size - 44) / 32000.0)  # 16 kHz mono s16 PCM
+        if seconds < 27.0:
+            cmd.extend(["-ac", str(audio_ctx_for(seconds))])
         if language:
             cmd.extend(["-l", language])
         subprocess.run(cmd, check=True, capture_output=True, timeout=120)
