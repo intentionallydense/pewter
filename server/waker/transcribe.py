@@ -191,12 +191,15 @@ class DictateHub:
         with self._cond:
             return self._ids.get(user, {}).get(client_id)
 
-    def add(self, user: str, text: str, source: str, ms: int, client_id: str | None = None) -> dict:
+    def add(self, user: str, text: str, source: str, ms: int, client_id: str | None = None,
+            arrive_ms: int | None = None) -> dict:
         with self._cond:
             if client_id and client_id in self._ids.get(user, {}):
                 return self._ids[user][client_id]
             item = {"id": secrets.token_hex(8), "seq": None, "text": text, "source": source,
                     "ts": round(self.clock(), 3), "ms": ms}
+            if arrive_ms is not None:
+                item["arrive_ms"] = arrive_ms
             if text:
                 seq = self._seq.get(user, 0) + 1
                 self._seq[user] = seq
@@ -346,6 +349,17 @@ def make_handler(svc: TranscribeService):
             client_id = (self.headers.get("X-Dictate-Id") or "").strip() or None
             if client_id and not DICTATE_ID_RE.match(client_id):
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": "X-Dictate-Id: 1-64 of [A-Za-z0-9._:-]"})
+            arrived = time.time()
+            stopped_raw = (self.headers.get("X-Dictate-Stopped-At") or "").strip()
+            arrive_ms = None
+            if stopped_raw:
+                try:
+                    stopped = float(stopped_raw)
+                except ValueError:
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "X-Dictate-Stopped-At: unix seconds"})
+                lag = (arrived - stopped) * 1000
+                if stopped == stopped and -60_000 < lag < 3_600_000:   # ignore NaN / wildly skewed clocks
+                    arrive_ms = int(lag)
             audio = self._read_audio()
             if audio is None:
                 return
@@ -369,8 +383,8 @@ def make_handler(svc: TranscribeService):
             if text is None:
                 return
             ms = int((time.monotonic() - t0) * 1000)
-            item = hub.add(user_id, text, source, ms, client_id)
-            self.log_message("dictate %s %d bytes %d ms seq=%s", user_id, len(audio), ms, item["seq"])
+            item = hub.add(user_id, text, source, ms, client_id, arrive_ms)
+            self.log_message("dictate %s %d bytes %d ms arrive=%s seq=%s", user_id, len(audio), ms, arrive_ms, item["seq"])
             return self._json(HTTPStatus.OK, {**item, "epoch": hub.epoch})
 
         def _dictate_events(self, query: str):

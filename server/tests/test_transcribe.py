@@ -175,6 +175,16 @@ class DictateTests(TranscribeTests):
         self.assertEqual(self._dpost(b"clip", self.tbee, cid="u-1")[1]["seq"], 1)
         self.assertEqual(len(self.calls), 2)
 
+    def test_stopped_at_reports_arrival_lag(self):
+        import time as _t
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/_pewter/dictate", data=b"clip", method="POST",
+                                     headers={"Authorization": f"Bearer {self.tweft}", "Content-Type": "audio/wav",
+                                              "X-Dictate-Stopped-At": str(_t.time() - 2.5)})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read())
+        self.assertTrue(2400 <= body["arrive_ms"] < 4000, body)
+        self.assertEqual(self._dpost(b"clip", self.tweft)[1].get("arrive_ms"), None)
+
     def test_bad_headers_and_params(self):
         self.assertEqual(self._dpost(b"a", self.tweft, source="bad source!")[0], 400)
         self.assertEqual(self._dpost(b"a", self.tweft, cid="x" * 65)[0], 400)

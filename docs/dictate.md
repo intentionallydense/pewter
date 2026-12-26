@@ -13,6 +13,8 @@ leaked one can be logged out alone.
 ## POST /_pewter/dictate
 - Body: raw audio. Preferred `audio/wav` (16 kHz, 16-bit mono PCM); anything ffmpeg reads is
   accepted (`audio/mp4`, `audio/ogg`, ...). Max 15 MiB.
+- Optional `X-Dictate-Stopped-At: <unix seconds, when the user tapped stop>`: the response then carries
+  `arrive_ms` (stop → request reached tin), to measure the watch → phone → tin hop. Server logs it too.
 - Optional headers: `X-Dictate-Source: watch|phone|mac` (free text, ≤32 chars, echoed back),
   `X-Dictate-Id: <client uuid>` (idempotency: a retry with the same id returns the stored
   result instead of transcribing twice).
