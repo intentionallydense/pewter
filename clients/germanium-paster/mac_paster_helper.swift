@@ -18,6 +18,7 @@ private struct PasteCommand: Decodable {
     let id: String?
     let source: String?
     let keepClipboard: Bool?
+    let after: String?   // "none" | "newline" (Shift+Return) | "send" (Return), after the paste lands
 }
 
 @MainActor
@@ -101,6 +102,7 @@ private final class ToastHUD {
 private enum KeySynth {
     private static let kVK_ANSI_V: CGKeyCode = 0x09
     private static let kVK_ANSI_Z: CGKeyCode = 0x06
+    private static let kVK_Return: CGKeyCode = 0x24
 
     static func checkAccessibilityPromptIfNeeded() -> Bool {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -119,7 +121,19 @@ private enum KeySynth {
         up.post(tap: .cghidEventTap)
     }
 
-    static func pasteText(_ text: String, keepClipboard: Bool) {
+    static func sendReturn(shift: Bool) {
+        guard let src = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: src, virtualKey: kVK_Return, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: kVK_Return, keyDown: false) else {
+            return
+        }
+        down.flags = shift ? .maskShift : []
+        up.flags = shift ? .maskShift : []
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    static func pasteText(_ text: String, keepClipboard: Bool, after: String = "none") {
         let pb = NSPasteboard.general
         let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = keepClipboard ? [] : (pb.pasteboardItems ?? []).map { item in
             item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
@@ -136,6 +150,11 @@ private enum KeySynth {
         }
 
         sendCommandChord(kVK_ANSI_V)
+
+        // Return / Shift+Return after the paste has landed (Sylvia 12-26: "every time i finish dictating ... send").
+        if after == "send" || after == "newline" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { KeySynth.sendReturn(shift: after == "newline") }
+        }
 
         if !keepClipboard {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
@@ -195,8 +214,9 @@ DispatchQueue.global(qos: .userInteractive).async {
         if cmd.cmd == "paste", let text = cmd.text, !text.isEmpty {
             let src = cmd.source ?? "watch"
             let keep = cmd.keepClipboard ?? false
+            let after = cmd.after ?? "none"
             DispatchQueue.main.sync {
-                KeySynth.pasteText(text, keepClipboard: keep)
+                KeySynth.pasteText(text, keepClipboard: keep, after: after)
                 MainActor.assumeIsolated {
                     ToastHUD.shared.lastPasteAt = Date()
                     let snippet = text.count > 96 ? String(text.prefix(96)) + "…" : text

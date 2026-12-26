@@ -28,6 +28,7 @@ DEFAULT_HOMESERVER = "https://pewter.intentiondense.net"
 DEFAULT_TOKEN_FILE = Path.home() / ".config" / "pewter" / "dictate-token"
 DEFAULT_HELPER_BIN = Path.home() / ".local" / "libexec" / "pewter-mac-paster-helper"
 DEFAULT_MAX_AGE_S = 30.0
+AFTER_CHOICES = ("send", "newline", "none")
 DEFAULT_WAIT_S = 25
 SEEN_CAP = 256
 
@@ -114,9 +115,10 @@ def login_device_token(
 class MacHelperBackend:
     """Drives the compiled Swift AppKit/CGEvent paster helper, or falls back to pbcopy+osascript."""
 
-    def __init__(self, helper_bin: Path = DEFAULT_HELPER_BIN, keep_clipboard: bool = False):
+    def __init__(self, helper_bin: Path = DEFAULT_HELPER_BIN, keep_clipboard: bool = False, after: str = "send"):
         self.helper_bin = helper_bin.expanduser()
         self.keep_clipboard = keep_clipboard
+        self.after = after if after in AFTER_CHOICES else "none"
         self._proc: subprocess.Popen[str] | None = None
 
     def _ensure_helper(self) -> subprocess.Popen[str] | None:
@@ -148,6 +150,7 @@ class MacHelperBackend:
                 "id": item_id,
                 "source": source,
                 "keepClipboard": self.keep_clipboard,
+                "after": self.after,
             }
             try:
                 proc.stdin.write(json.dumps(cmd, ensure_ascii=False) + "\n")
@@ -177,6 +180,10 @@ class MacHelperBackend:
             check=True,
             timeout=4,
         )
+        if self.after in ("send", "newline"):
+            time.sleep(0.15)
+            mod = " using shift down" if self.after == "newline" else ""
+            subprocess.run(["osascript", "-e", f'tell application "System Events" to key code 36{mod}'], check=False, timeout=4)
         preview = (text[:64] + "…") if len(text) > 64 else text
         esc_preview = preview.replace("\\", "\\\\").replace('"', '\\"')
         subprocess.run(
@@ -370,6 +377,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-age", type=float, default=DEFAULT_MAX_AGE_S, help="Drop transcripts older than N seconds")
     ap.add_argument("--ignore-sources", default="mac", help="Comma-separated sources to ignore (default: mac)")
     ap.add_argument("--keep-clipboard", action="store_true", help="Leave dictated text on the macOS clipboard")
+    ap.add_argument("--after", choices=AFTER_CHOICES, default=os.environ.get("PEWTER_DICTATE_AFTER", "send"),
+                    help="Key after each paste: send = Return (default), newline = Shift+Return, none")
     ap.add_argument("--trailing-space", action="store_true", help="Append a trailing space to each paste")
     ap.add_argument("--login", metavar="USERNAME", help="Mint a dedicated Matrix device token and save to --token-file")
     ap.add_argument("--device-name", default="germanium-dictate-paster", help="Matrix device display name for --login")
@@ -392,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ignore = {s.strip().lower() for s in args.ignore_sources.split(",") if s.strip()}
-    backend = MacHelperBackend(helper_bin=args.helper_bin, keep_clipboard=args.keep_clipboard)
+    backend = MacHelperBackend(helper_bin=args.helper_bin, keep_clipboard=args.keep_clipboard, after=args.after)
     poller = DictatePoller(
         homeserver=args.homeserver,
         token_getter=lambda: read_token(args.token_file),
