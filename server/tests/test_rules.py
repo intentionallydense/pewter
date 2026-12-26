@@ -125,6 +125,14 @@ class Policy(Sim):
         self.assertEqual(j["rooms"][0]["count"], 2)
         self.assertIn("Lab", j["text"])
 
+    def test_digest_room_mention_wakes_now(self):
+        self.sync(BEE, {LAB: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "digest:30m"}}]}})
+        self.post(LAB, ADM, "plain chatter")
+        self.post(LAB, ADM, "@bee are you there?", mentions=[BEE])
+        [j] = self.jobs(BEE, settle=10)
+        self.assertFalse(j["digest"])
+        self.assertIn("mention", j["reasons"])
+
     def test_never_wakes_on_edits_reactions_notices_own(self):
         e = self.post(GEN, ADM, "@bee typo", mentions=[BEE])
         self.due()

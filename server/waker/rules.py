@@ -431,7 +431,9 @@ class Engine:
         if not self.is_human(sender) and hops >= HOP_LIMIT:
             self._log(agent, now, "suppressed", "hops", [item], why)
             return
-        slot = "digest" if setting.startswith("digest:") else "pending"
+        # a mention, DM or @room is for the agent personally: wake now even in a digest room (Sylvia waited 30 min, 12-26)
+        personal = any(r in why for r in ("mention", "dm", "room"))
+        slot = "digest" if setting.startswith("digest:") and not personal else "pending"
         wait = int(setting[7:-1]) * 60 if slot == "digest" else self.debounce
         if A[slot] is None:
             A[slot] = {"due": now + wait, "items": [], "reasons": [], "created": now}
