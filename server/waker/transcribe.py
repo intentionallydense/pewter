@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socketserver
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 MAX_AUDIO_BYTES = 15 * 1024 * 1024  # 15 MiB (~12 min of compressed Opus/AAC speech)
@@ -141,6 +143,75 @@ class AuthVerifier:
         return uid
 
 
+DICTATE_KEEP = 50          # transcripts kept per user, in memory only
+DICTATE_IDS_KEEP = 200     # client X-Dictate-Id results remembered per user (retry idempotency)
+DICTATE_MAX_WAITING = 3    # dictate uploads allowed to queue for the whisper worker
+DICTATE_MAX_WAIT_S = 55.0  # long-poll ceiling (nginx proxy_read_timeout is 70 s)
+DICTATE_SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+DICTATE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+class DictateHub:
+    """Per-user in-memory feed of finished dictation transcripts (docs/dictate.md).
+
+    Nothing touches disk; everything is gone on restart, which `epoch` tells clients about.
+    """
+
+    def __init__(self, clock=time.time, keep: int = DICTATE_KEEP, ids_keep: int = DICTATE_IDS_KEEP):
+        self.clock = clock
+        self.keep = keep
+        self.ids_keep = ids_keep
+        self.epoch = secrets.token_hex(8)
+        self._cond = threading.Condition()
+        self._items: dict[str, list[dict]] = {}
+        self._seq: dict[str, int] = {}
+        self._ids: dict[str, dict[str, dict]] = {}
+        self.waiting = 0
+
+    def head(self, user: str) -> int:
+        with self._cond:
+            return self._seq.get(user, 0)
+
+    def lookup(self, user: str, client_id: str | None) -> dict | None:
+        if not client_id:
+            return None
+        with self._cond:
+            return self._ids.get(user, {}).get(client_id)
+
+    def add(self, user: str, text: str, source: str, ms: int, client_id: str | None = None) -> dict:
+        with self._cond:
+            if client_id and client_id in self._ids.get(user, {}):
+                return self._ids[user][client_id]
+            item = {"id": secrets.token_hex(8), "seq": None, "text": text, "source": source,
+                    "ts": round(self.clock(), 3), "ms": ms}
+            if text:
+                seq = self._seq.get(user, 0) + 1
+                self._seq[user] = seq
+                item["seq"] = seq
+                items = self._items.setdefault(user, [])
+                items.append({k: item[k] for k in ("id", "seq", "text", "source", "ts")})
+                del items[:-self.keep]
+                self._cond.notify_all()
+            if client_id:
+                ids = self._ids.setdefault(user, {})
+                ids[client_id] = item
+                while len(ids) > self.ids_keep:
+                    ids.pop(next(iter(ids)))
+            return item
+
+    def events(self, user: str, after: int | None, wait: float) -> tuple[list[dict], int]:
+        deadline = time.monotonic() + max(0.0, min(wait, DICTATE_MAX_WAIT_S))
+        with self._cond:
+            if after is None or after > self._seq.get(user, 0):
+                after = self._seq.get(user, 0)
+            while True:
+                new = [dict(it) for it in self._items.get(user, []) if it["seq"] > after]
+                left = deadline - time.monotonic()
+                if new or left <= 0:
+                    return new, (new[-1]["seq"] if new else after)
+                self._cond.wait(left)
+
+
 class TranscribeService:
     def __init__(
         self,
@@ -159,6 +230,7 @@ class TranscribeService:
         self.transcribe_fn = transcribe_fn
         self.max_bytes = max_bytes
         self.sem = threading.Semaphore(1)
+        self.dictate = DictateHub()
 
 
 def make_handler(svc: TranscribeService):
@@ -178,55 +250,131 @@ def make_handler(svc: TranscribeService):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _auth(self) -> str | None:
+            user_id = svc.verifier.verify(self.headers.get("Authorization"))
+            if not user_id:
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "valid Matrix Bearer token required"})
+            return user_id
+
+        def _read_audio(self) -> bytes | None:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                self._json(HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length required"})
+                return None
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                return None
+            if length <= 0:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "empty audio payload"})
+                return None
+            if length > svc.max_bytes:
+                self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "audio exceeds 15 MiB limit"})
+                return None
+            audio = self.rfile.read(length)
+            if len(audio) != length:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "truncated audio upload"})
+                return None
+            return audio
+
+        def _transcribe(self, audio: bytes, default_ext: str = ".webm") -> str | None:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            ext = EXT_BY_CTYPE.get(ctype, default_ext)
+            if not svc.sem.acquire(timeout=45.0):
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "transcriber busy, try again"})
+                return None
+            try:
+                return svc.transcribe_fn(audio, ext, svc.model, svc.threads, svc.language)
+            except subprocess.CalledProcessError as e:
+                err = (e.stderr or b"").decode("utf-8", "replace").strip()[:240]
+                self._json(HTTPStatus.BAD_REQUEST, {"error": f"audio decode/transcribe failed: {err or e.returncode}"})
+            except subprocess.TimeoutExpired:
+                self._json(HTTPStatus.GATEWAY_TIMEOUT, {"error": "transcription timed out"})
+            except Exception as e:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)[:240]})
+            finally:
+                svc.sem.release()
+            return None
+
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             if path == "/_pewter/transcribe/health":
                 return self._json(HTTPStatus.OK, {"ok": True})
+            if path == "/_pewter/dictate/events":
+                return self._dictate_events(query)
             return self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            if path == "/_pewter/dictate":
+                return self._dictate_post()
             if path != "/_pewter/transcribe":
                 return self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-
-            user_id = svc.verifier.verify(self.headers.get("Authorization"))
+            user_id = self._auth()
             if not user_id:
-                return self._json(HTTPStatus.UNAUTHORIZED, {"error": "valid Matrix Bearer token required"})
-
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is None:
-                return self._json(HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length required"})
-            try:
-                length = int(raw_len)
-            except ValueError:
-                return self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
-            if length <= 0:
-                return self._json(HTTPStatus.BAD_REQUEST, {"error": "empty audio payload"})
-            if length > svc.max_bytes:
-                return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "audio exceeds 15 MiB limit"})
-
-            audio = self.rfile.read(length)
-            if len(audio) != length:
-                return self._json(HTTPStatus.BAD_REQUEST, {"error": "truncated audio upload"})
-
-            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            ext = EXT_BY_CTYPE.get(ctype, ".webm")
-
-            if not svc.sem.acquire(timeout=45.0):
-                return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "transcriber busy, try again"})
-            try:
-                text = svc.transcribe_fn(audio, ext, svc.model, svc.threads, svc.language)
-            except subprocess.CalledProcessError as e:
-                err = (e.stderr or b"").decode("utf-8", "replace").strip()[:240]
-                return self._json(HTTPStatus.BAD_REQUEST, {"error": f"audio decode/transcribe failed: {err or e.returncode}"})
-            except subprocess.TimeoutExpired:
-                return self._json(HTTPStatus.GATEWAY_TIMEOUT, {"error": "transcription timed out"})
-            except Exception as e:
-                return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)[:240]})
-            finally:
-                svc.sem.release()
-
+                return
+            audio = self._read_audio()
+            if audio is None:
+                return
+            text = self._transcribe(audio)
+            if text is None:
+                return
             return self._json(HTTPStatus.OK, {"text": text, "user_id": user_id})
+
+        def _dictate_post(self):
+            hub = svc.dictate
+            user_id = self._auth()
+            if not user_id:
+                return
+            source = (self.headers.get("X-Dictate-Source") or "").strip() or "unknown"
+            if not DICTATE_SOURCE_RE.match(source):
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "X-Dictate-Source: 1-32 of [A-Za-z0-9._-]"})
+            client_id = (self.headers.get("X-Dictate-Id") or "").strip() or None
+            if client_id and not DICTATE_ID_RE.match(client_id):
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "X-Dictate-Id: 1-64 of [A-Za-z0-9._:-]"})
+            audio = self._read_audio()
+            if audio is None:
+                return
+            done = hub.lookup(user_id, client_id)
+            if done is not None:
+                return self._json(HTTPStatus.OK, {**done, "epoch": hub.epoch, "repeat": True})
+            with hub._cond:
+                if hub.waiting >= DICTATE_MAX_WAITING:
+                    full = True
+                else:
+                    full = False
+                    hub.waiting += 1
+            if full:
+                return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "dictation queue full, retry shortly"})
+            try:
+                t0 = time.monotonic()
+                text = self._transcribe(audio, ".wav")
+            finally:
+                with hub._cond:
+                    hub.waiting -= 1
+            if text is None:
+                return
+            ms = int((time.monotonic() - t0) * 1000)
+            item = hub.add(user_id, text, source, ms, client_id)
+            self.log_message("dictate %s %d bytes %d ms seq=%s", user_id, len(audio), ms, item["seq"])
+            return self._json(HTTPStatus.OK, {**item, "epoch": hub.epoch})
+
+        def _dictate_events(self, query: str):
+            hub = svc.dictate
+            user_id = self._auth()
+            if not user_id:
+                return
+            q = urllib.parse.parse_qs(query)
+            try:
+                after = int(q["after"][0]) if "after" in q else None
+                wait = float(q.get("wait", ["25"])[0])
+            except ValueError:
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "after must be int, wait a number"})
+            if wait != wait or wait < 0:
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "wait must be >= 0"})
+            items, nxt = hub.events(user_id, after, wait)
+            return self._json(HTTPStatus.OK, {"items": items, "next": nxt, "epoch": hub.epoch})
 
     return Handler
 
