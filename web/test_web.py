@@ -158,6 +158,8 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("requestSession", init_js)
         self.assertIn("syncSwSession", init_js)
         self.assertIn("mountPewterVoiceButton", init_js)
+        self.assertIn("ensurePewterDictatePoller", init_js)
+        self.assertIn("/_pewter/dictate/events", init_js)
         self.assertIn("/_pewter/transcribe", init_js)
         self.assertIn("syncSidebarThreadCards", init_js)
         self.assertIn("pewter-thread-drawer", init_js)
@@ -294,6 +296,200 @@ class PewterWebTests(unittest.TestCase):
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("EVAL_OK", res.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
+    def test_dictate_events_feed_auto_insert_chip_and_dedup(self):
+        init_path = WEB_DIR / "pewter-init.js"
+        script = f"""
+        const fs = require('fs');
+        const code = fs.readFileSync({json.dumps(str(init_path))}, 'utf8');
+        global.window = global;
+        window.location = {{ origin: 'https://pewter.intentiondense.net', host: 'pewter.intentiondense.net', pathname: '/home/%23suggestions%3Apewter.intentiondense.net/' }};
+        const store = new Map([
+          ['cinny_access_token', 'tok_dict'],
+          ['cinny_user_id', '@sylvia:pewter.intentiondense.net'],
+          ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+        ]);
+        window.localStorage = {{
+          get length() {{ return store.size; }},
+          key: (i) => Array.from(store.keys())[i],
+          getItem: (k) => store.has(k) ? store.get(k) : null,
+          setItem: (k, v) => store.set(k, String(v)),
+          removeItem: (k) => store.delete(k),
+        }};
+        window.navigator = {{ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', maxTouchPoints: 0 }};
+        window.addEventListener = () => {{}};
+        window.getComputedStyle = () => ({{ display: 'block', flexDirection: 'row' }});
+        let mutCb = null;
+        window.MutationObserver = class {{
+          constructor(cb) {{ mutCb = cb; }}
+          observe() {{}}
+        }};
+        window.DOMParser = class {{
+          parseFromString() {{ return {{ body: {{ firstElementChild: {{ childNodes: [] }}, childNodes: [] }} }}; }}
+        }};
+        const mkEl = (tag) => ({{
+          tagName: tag.toUpperCase(),
+          nodeType: 1,
+          children: [],
+          childNodes: [],
+          listeners: {{}},
+          style: {{ setProperty() {{}} }},
+          dataset: {{}},
+          classList: {{ add() {{}}, remove() {{}} }},
+          attributes: new Map(),
+          setAttribute(k, v) {{ this.attributes.set(k, String(v)); }},
+          getAttribute(k) {{ return this.attributes.get(k) || null; }},
+          hasAttribute(k) {{ return this.attributes.has(k); }},
+          removeAttribute(k) {{ this.attributes.delete(k); }},
+          appendChild(c) {{ c.parentElement = this; c.parentNode = this; this.children.push(c); this.childNodes.push(c); return c; }},
+          insertBefore(n, ref) {{
+            n.parentElement = this; n.parentNode = this;
+            const i = ref ? this.children.indexOf(ref) : -1;
+            if (i >= 0) this.children.splice(i, 0, n); else this.children.unshift(n);
+            this.childNodes = this.children.slice();
+            return n;
+          }},
+          remove() {{
+            if (this.parentElement) {{
+              const idx = this.parentElement.children.indexOf(this);
+              if (idx >= 0) this.parentElement.children.splice(idx, 1);
+            }}
+          }},
+          addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+          dispatchEvent(ev) {{
+            const list = this.listeners[ev.type] || [];
+            list.forEach(fn => fn(ev));
+            return true;
+          }},
+          focus() {{}},
+          setSelectionRange() {{}},
+          closest() {{ return null; }},
+          querySelector(sel) {{
+            for (const c of this.children) {{
+              if (sel === '[data-pt-input]' && c.hasAttribute('data-pt-input')) return c;
+              if (sel === '.pt-drawer-foot' && c.className === 'pt-drawer-foot') return c;
+              const hit = c.querySelector && c.querySelector(sel);
+              if (hit) return hit;
+            }}
+            return null;
+          }},
+          querySelectorAll(sel) {{
+            const out = [];
+            const walk = (n) => {{
+              for (const c of n.children || []) {{
+                if (sel === '[data-slate-string]' && c.hasAttribute('data-slate-string')) out.push(c);
+                if (sel === '[data-pewter-dictate-bar]' && c.hasAttribute('data-pewter-dictate-bar')) out.push(c);
+                walk(c);
+              }}
+            }};
+            walk(this);
+            return out;
+          }},
+          get firstChild() {{ return this.children[0] || null; }},
+          get lastElementChild() {{ return this.children[this.children.length - 1] || null; }},
+          get firstElementChild() {{ return this.children[0] || null; }},
+        }});
+
+        // Build RoomInput host hierarchy: host -> bar -> wrap -> ed -> slateLeaf
+        const host = mkEl('div');
+        const bar = mkEl('div');
+        const leftBox = mkEl('div');
+        const wrap = mkEl('div');
+        const rightBox = mkEl('div');
+        const ed = mkEl('div');
+        ed.setAttribute('data-editable-name', 'RoomInput');
+        ed.setAttribute('data-slate-editor', 'true');
+        const slateLeaf = mkEl('span');
+        slateLeaf.setAttribute('data-slate-string', 'true');
+        slateLeaf.textContent = '';
+        ed.appendChild(slateLeaf);
+        wrap.appendChild(ed);
+        bar.appendChild(leftBox);
+        bar.appendChild(wrap);
+        bar.appendChild(rightBox);
+        host.appendChild(bar);
+
+        const body = Object.assign(mkEl('body'), {{ contains: () => true }});
+        body.appendChild(host);
+
+        const nowSec = Date.now() / 1000;
+        let pollStep = 0;
+        const pollUrls = [];
+        window.fetch = async (url, init) => {{
+          if (url.startsWith('/_pewter/dictate/events')) {{
+            pollUrls.push(url);
+            pollStep += 1;
+            if (pollStep === 1) {{
+              // Initial sync omits after, sets cursor to 10
+              return {{ ok: true, status: 200, json: async () => ({{ epoch: 'ep1', items: [], next: 10 }}) }};
+            }}
+            if (pollStep === 2) {{
+              // Desktop default: should render 1-click Insert chip (since composer doesn't have it)
+              return {{ ok: true, status: 200, json: async () => ({{
+                epoch: 'ep1',
+                items: [{{ id: 'd1', seq: 11, text: 'whispered from wrist', source: 'watch', ts: nowSec }}],
+                next: 11,
+              }}) }};
+            }}
+            if (pollStep === 3) {{
+              // Simulate germanium-paster having ALREADY pasted 'already pasted by mac' into RoomInput!
+              slateLeaf.textContent = 'prefix already pasted by mac';
+              return {{ ok: true, status: 200, json: async () => ({{
+                epoch: 'ep1',
+                items: [{{ id: 'd2', seq: 12, text: 'already pasted by mac', source: 'watch', ts: nowSec }}],
+                next: 12,
+              }}) }};
+            }}
+            return new Promise(() => {{}}); // park long-poll cleanly
+          }}
+          return {{ ok: true, status: 200, json: async () => ({{}}) }};
+        }};
+
+        global.document = {{
+          readyState: 'complete',
+          visibilityState: 'visible',
+          title: 'Pewter',
+          head: mkEl('head'),
+          body,
+          documentElement: mkEl('html'),
+          createElement: mkEl,
+          createTextNode: (t) => ({{ nodeType: 3, nodeValue: t }}),
+          createDocumentFragment: () => mkEl('frag'),
+          getElementById: () => null,
+          querySelector: (sel) => {{
+            if (sel.includes('RoomInput')) return ed;
+            return body.querySelector(sel);
+          }},
+          querySelectorAll: (sel) => body.querySelectorAll(sel),
+          addEventListener: () => {{}},
+          dispatchEvent: () => true,
+        }};
+
+        eval(code);
+
+        setTimeout(() => {{
+          if (pollUrls[0] !== '/_pewter/dictate/events?wait=0') {{
+            console.error('BAD_INITIAL_SYNC', pollUrls);
+            process.exit(2);
+          }}
+          if (pollUrls[1] !== '/_pewter/dictate/events?after=10&wait=25') {{
+            console.error('BAD_SECOND_POLL', pollUrls);
+            process.exit(3);
+          }}
+          // Step 2 delivered d1 ('whispered from wrist') -> desktop chip existed until step 3's already-pasted item cleared banners & did NOT show a new chip for d2!
+          const bars = body.querySelectorAll('[data-pewter-dictate-bar]');
+          if (bars.length !== 0) {{
+            console.error('EXPECTED_DEDUP_TO_SUPPRESS_CHIP', bars.length);
+            process.exit(4);
+          }}
+          console.log('DICTATE_FEED_OK', JSON.stringify(pollUrls.slice(0, 3)));
+          process.exit(0);
+        }}, 550);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DICTATE_FEED_OK", res.stdout)
 
 
 if __name__ == "__main__":

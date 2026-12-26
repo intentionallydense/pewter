@@ -952,11 +952,68 @@
     voiceState.recorder = null;
   }
 
+  function getActiveThreadInput() {
+    if (!threadUiState || !threadUiState.open || threadUiState.mode === 'list') return null;
+    var drawer = threadUiState.drawerEl || document.getElementById('pewter-thread-drawer');
+    if (!drawer) return null;
+    return drawer.querySelector('[data-pt-input]');
+  }
+
+  function readActiveComposerText() {
+    var threadInput = getActiveThreadInput();
+    if (threadInput) {
+      return String(threadInput.value || '');
+    }
+    var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+    if (!ed) return '';
+    var existingStrings = ed.querySelectorAll('[data-slate-string]');
+    var existingText = '';
+    for (var i = 0; i < existingStrings.length; i += 1) {
+      existingText += existingStrings[i].textContent || '';
+    }
+    return existingText;
+  }
+
+  function activeComposerContainsTail(snippet) {
+    var needle = String(snippet || '').trim();
+    if (!needle) return false;
+    var cur = readActiveComposerText().trim();
+    if (!cur) return false;
+    return cur.slice(-needle.length) === needle;
+  }
+
   function insertDictatedText(text) {
     var trimmed = String(text || '').trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
+
+    var threadInput = getActiveThreadInput();
+    if (threadInput) {
+      var curVal = String(threadInput.value || '');
+      var start =
+        typeof threadInput.selectionStart === 'number' ? threadInput.selectionStart : curVal.length;
+      var end =
+        typeof threadInput.selectionEnd === 'number' ? threadInput.selectionEnd : curVal.length;
+      var before = curVal.slice(0, start);
+      var after = curVal.slice(end);
+      var padBefore = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+      var padAfter = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+      var piece = padBefore + trimmed + padAfter;
+      threadInput.value = before + piece + after;
+      var caret = before.length + padBefore.length + trimmed.length;
+      try {
+        threadInput.focus();
+        if (typeof threadInput.setSelectionRange === 'function') {
+          threadInput.setSelectionRange(caret, caret);
+        }
+      } catch (_e) {}
+      try {
+        threadInput.dispatchEvent(new Event('input', { bubbles: true }));
+      } catch (_e2) {}
+      return true;
+    }
+
     var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
-    if (!ed) return;
+    if (!ed) return false;
 
     var existingStrings = ed.querySelectorAll('[data-slate-string]');
     var existingText = '';
@@ -1007,6 +1064,7 @@
         } catch (_e2) {}
       }
     }, 55);
+    return true;
   }
 
   function cancelVoiceRecording() {
@@ -1203,6 +1261,339 @@
       rightCluster.appendChild(btn);
     }
   }
+
+  /* Remote / Apple Watch whisper dictation feed (`GET /_pewter/dictate/events`):
+   * Syncs to current head on startup (omitting `after` so history never replays), then
+   * long-polls while a composer is mounted and the tab is visible.
+   * - On iOS/touch devices (Stannum Pewter tile on iPhone) or when auto-insert is toggled on,
+   *   waits 380 ms to verify `germanium-paster` didn't already `⌘V` the exact phrase into
+   *   this composer, then inserts directly.
+   * - On desktop with auto-insert off, silently skips if `germanium-paster` already pasted
+   *   into the focused composer, or shows a 1-click `⌚ Insert` chip above the composer. */
+  var DICTATE_AUTO_KEY = 'pewter_dictate_auto';
+  var DICTATE_MAX_AGE_SEC = 35;
+  var dictateFeedState = {
+    running: false,
+    inFlight: false,
+    abortCtrl: null,
+    timerId: null,
+    epoch: null,
+    after: null,
+    seenIds: [],
+    seenSet: new Set(),
+    backoffMs: 1200,
+    disabled: false,
+  };
+
+  function isDictateAutoEnabled() {
+    try {
+      var pref = window.localStorage && window.localStorage.getItem(DICTATE_AUTO_KEY);
+      if (pref === '1') return true;
+      if (pref === '0') return false;
+    } catch (_e) {}
+    var ua = (window.navigator && window.navigator.userAgent) || '';
+    var touchPts = Number((window.navigator && window.navigator.maxTouchPoints) || 0);
+    return /iPhone|iPad|iPod|Android/i.test(ua) || (touchPts > 1 && /Macintosh/i.test(ua));
+  }
+
+  function setDictateAutoEnabled(on) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(DICTATE_AUTO_KEY, on ? '1' : '0');
+      }
+    } catch (_e) {}
+  }
+
+  function findDictateBannerHost() {
+    var threadInput = getActiveThreadInput();
+    if (threadInput) {
+      var drawer = threadUiState.drawerEl || document.getElementById('pewter-thread-drawer');
+      var foot = drawer && drawer.querySelector('.pt-drawer-foot');
+      if (foot) return foot;
+    }
+    var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+    return (
+      ed &&
+      ed.parentElement &&
+      ed.parentElement.parentElement &&
+      ed.parentElement.parentElement.parentElement
+    );
+  }
+
+  function dismissDictateBanners() {
+    var old = document.querySelectorAll('[data-pewter-dictate-bar]');
+    for (var i = 0; i < old.length; i += 1) {
+      old[i].remove();
+    }
+  }
+
+  function showDictateChip(item) {
+    var host = findDictateBannerHost();
+    if (!host) return;
+    dismissDictateBanners();
+
+    var text = String((item && item.text) || '').trim();
+    if (!text) return;
+    var preview = text.length > 84 ? text.slice(0, 82) + '…' : text;
+    var srcLabel = item && item.source ? String(item.source) : 'watch';
+
+    var bar = document.createElement('div');
+    bar.setAttribute('data-pewter-ui', '1');
+    bar.setAttribute('data-pewter-dictate-bar', '1');
+    bar.style.cssText =
+      'display:flex;align-items:center;gap:8px;padding:6px 10px;margin:0 0 6px 0;' +
+      'border-radius:8px;font-size:12.5px;line-height:1.35;' +
+      'background:var(--pt-sv,rgba(127,127,127,0.16));color:var(--pt-on-sv,inherit);' +
+      'box-shadow:inset 0 0 0 1px var(--pt-sv-line,rgba(127,127,127,0.24));';
+
+    var badge = document.createElement('span');
+    badge.textContent = '⌚ ' + srcLabel + ':';
+    badge.style.cssText = 'font-weight:600;opacity:0.8;flex:none;';
+
+    var snippet = document.createElement('span');
+    snippet.textContent = '“' + preview + '”';
+    snippet.title = text;
+    snippet.style.cssText =
+      'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+
+    var mkChipBtn = function (label, primary) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.style.cssText =
+        'flex:none;cursor:pointer;border:0;border-radius:6px;padding:3px 9px;' +
+        'font:inherit;font-size:12px;font-weight:600;' +
+        (primary
+          ? 'background:var(--pt-primary,#2E5275);color:var(--pt-on-primary,#FFFFFF);'
+          : 'background:rgba(127,127,127,0.18);color:inherit;');
+      return b;
+    };
+
+    var insertBtn = mkChipBtn('Insert', true);
+    insertBtn.setAttribute('data-pewter-dictate-insert', '1');
+    insertBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dismissDictateBanners();
+      if (!activeComposerContainsTail(text)) {
+        insertDictatedText(text);
+      }
+    });
+
+    var autoBtn = mkChipBtn('Auto', false);
+    autoBtn.title = 'Auto-insert incoming Watch whispers in this browser';
+    autoBtn.setAttribute('data-pewter-dictate-auto', '1');
+    autoBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setDictateAutoEnabled(true);
+      dismissDictateBanners();
+      if (!activeComposerContainsTail(text)) {
+        insertDictatedText(text);
+      }
+    });
+
+    var closeBtn = mkChipBtn('×', false);
+    closeBtn.title = 'Dismiss';
+    closeBtn.setAttribute('aria-label', 'Dismiss dictated text');
+    closeBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dismissDictateBanners();
+    });
+
+    bar.appendChild(badge);
+    bar.appendChild(snippet);
+    bar.appendChild(insertBtn);
+    bar.appendChild(autoBtn);
+    bar.appendChild(closeBtn);
+    host.insertBefore(bar, host.firstChild);
+  }
+
+  function deliverDictateItem(item) {
+    if (!item || typeof item !== 'object') return;
+    var itemId = String(item.id || item.seq || '');
+    if (itemId && dictateFeedState.seenSet.has(itemId)) return;
+    if (itemId) {
+      dictateFeedState.seenSet.add(itemId);
+      dictateFeedState.seenIds.push(itemId);
+      if (dictateFeedState.seenIds.length > 128) {
+        var oldest = dictateFeedState.seenIds.shift();
+        dictateFeedState.seenSet.delete(oldest);
+      }
+    }
+    var text = String(item.text || '').trim();
+    if (!text) return;
+    var ts = Number(item.ts || 0);
+    if (ts > 0 && Date.now() / 1000 - ts > DICTATE_MAX_AGE_SEC) return;
+
+    // Wait briefly so macOS `germanium-paster` (if active on this machine and focused on this tab)
+    // finishes its CGEvent ⌘V first; if the text is already at the tail of the composer, skip!
+    var delayMs = isDictateAutoEnabled() ? 320 : 360;
+    var h = setTimeout(function () {
+      if (activeComposerContainsTail(text)) {
+        dismissDictateBanners();
+        return;
+      }
+      if (isDictateAutoEnabled()) {
+        if (insertDictatedText(text)) {
+          var ed = document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+          if (ed && !getActiveThreadInput()) {
+            showVoiceNotice(ed, '⌚ Dictated from ' + (item.source || 'watch'));
+          }
+        }
+      } else {
+        showDictateChip(item);
+      }
+    }, delayMs);
+    if (h && typeof h.unref === 'function') h.unref();
+  }
+
+  function hasMountedComposer() {
+    if (getActiveThreadInput()) return true;
+    return !!document.querySelector('[data-editable-name="RoomInput"][data-slate-editor="true"]');
+  }
+
+  function stopDictateFeed() {
+    dictateFeedState.running = false;
+    if (dictateFeedState.timerId) {
+      clearTimeout(dictateFeedState.timerId);
+      dictateFeedState.timerId = null;
+    }
+    if (dictateFeedState.abortCtrl) {
+      try {
+        dictateFeedState.abortCtrl.abort();
+      } catch (_e) {}
+      dictateFeedState.abortCtrl = null;
+    }
+  }
+
+  function scheduleNextDictatePoll(ms) {
+    if (!dictateFeedState.running || dictateFeedState.disabled) return;
+    if (dictateFeedState.timerId) clearTimeout(dictateFeedState.timerId);
+    var h = setTimeout(function () {
+      dictateFeedState.timerId = null;
+      stepDictatePoll();
+    }, Math.max(40, ms));
+    if (h && typeof h.unref === 'function') h.unref();
+    dictateFeedState.timerId = h;
+  }
+
+  function stepDictatePoll() {
+    if (!dictateFeedState.running || dictateFeedState.inFlight || dictateFeedState.disabled) return;
+    if (document.visibilityState && document.visibilityState !== 'visible') {
+      stopDictateFeed();
+      return;
+    }
+    var tok = storedAccessToken();
+    if (!tok || !hasMountedComposer()) {
+      stopDictateFeed();
+      return;
+    }
+
+    var qs = dictateFeedState.after === null
+      ? '?wait=0'
+      : '?after=' + encodeURIComponent(String(dictateFeedState.after)) + '&wait=25';
+    var ctrl = typeof window.AbortController === 'function' ? new window.AbortController() : null;
+    dictateFeedState.abortCtrl = ctrl;
+    dictateFeedState.inFlight = true;
+
+    var fetchFn = origFetch || window.fetch;
+    var reqOpts = {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + tok },
+    };
+    if (ctrl) reqOpts.signal = ctrl.signal;
+
+    fetchFn
+      .call(window, '/_pewter/dictate/events' + qs, reqOpts)
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          var statusErr = new Error('dictate HTTP ' + res.status);
+          statusErr.status = res.status;
+          throw statusErr;
+        }
+        return res
+          .json()
+          .catch(function () {
+            return {};
+          })
+          .then(function (data) {
+            if (!res.ok) {
+              var e2 = new Error('dictate HTTP ' + res.status);
+              e2.status = res.status;
+              throw e2;
+            }
+            return data;
+          });
+      })
+      .then(function (data) {
+        dictateFeedState.inFlight = false;
+        dictateFeedState.abortCtrl = null;
+        if (!data || typeof data.next !== 'number') {
+          scheduleNextDictatePoll(10000);
+          return;
+        }
+        dictateFeedState.backoffMs = 1200;
+        var epoch = String(data.epoch || '');
+        if (dictateFeedState.epoch !== null && epoch && epoch !== dictateFeedState.epoch) {
+          dictateFeedState.epoch = epoch;
+          dictateFeedState.after = data.next;
+          scheduleNextDictatePoll(80);
+          return;
+        }
+        var wasInitialSync = dictateFeedState.after === null;
+        if (epoch) dictateFeedState.epoch = epoch;
+        dictateFeedState.after = data.next;
+        if (!wasInitialSync && Array.isArray(data.items)) {
+          for (var i = 0; i < data.items.length; i += 1) {
+            deliverDictateItem(data.items[i]);
+          }
+        }
+        scheduleNextDictatePoll(60);
+      })
+      .catch(function (err) {
+        dictateFeedState.inFlight = false;
+        dictateFeedState.abortCtrl = null;
+        if (!dictateFeedState.running) return;
+        if (err && err.name === 'AbortError') return;
+        if (err && (err.status === 401 || err.status === 403)) {
+          stopDictateFeed();
+          return;
+        }
+        var waitMs = err && err.status === 404 ? 30000 : dictateFeedState.backoffMs;
+        dictateFeedState.backoffMs = Math.min(20000, Math.round(dictateFeedState.backoffMs * 1.7));
+        scheduleNextDictatePoll(waitMs);
+      });
+  }
+
+  function ensurePewterDictatePoller() {
+    if (dictateFeedState.disabled) return;
+    if (document.visibilityState && document.visibilityState !== 'visible') {
+      if (dictateFeedState.running) stopDictateFeed();
+      return;
+    }
+    if (!storedAccessToken() || !hasMountedComposer()) {
+      if (dictateFeedState.running) stopDictateFeed();
+      return;
+    }
+    if (!dictateFeedState.running) {
+      dictateFeedState.running = true;
+      stepDictatePoll();
+    }
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') {
+      ensurePewterDictatePoller();
+    } else {
+      stopDictateFeed();
+    }
+  });
+
+  window.addEventListener('pagehide', function () {
+    stopDictateFeed();
+  });
 
   /* ==========================================================================
    * Sidebar Thread Tree & Full-Column Channel Thread View (MSC3440 + Pins)
@@ -3729,6 +4120,7 @@
     applyPewterBranding();
     renderPewterMath();
     mountPewterVoiceButton();
+    ensurePewterDictatePoller();
     scheduleThreadsUiSync();
   }
 
