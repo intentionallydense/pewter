@@ -19,6 +19,7 @@ Zero npm / Rollup rebuild required (~0.08s, ~25 MB RSS):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import shutil
 import sys
@@ -146,8 +147,84 @@ def install_katex(tarball: Path, out: Path) -> None:
             sys.exit(f"build_pewter_web: missing {req} in KaTeX tarball {tarball}")
 
 
-def rewrite_index_html(src_html: str, *, include_katex: bool = False) -> str:
+def patch_cinny_main_bundle(js_text: str) -> str | None:
+    """Exclude `m.thread` replies from Cinny's main room timeline (`Qq`) and ArrowUp edit (`N5`).
+
+    With `threadSupport: false`, Cinny filters `m.annotation` and `m.replace` out of the main
+    timeline (`Ot`) and room preview (`aPe`) via `Qq(ev)`. Adding `Cn.Thread` (`"m.thread"`)
+    there keeps thread root messages (and Pewter's `.pewter-timeline-pill` count pill) in the
+    main channel while preventing thread replies from rendering inline—preserving sender
+    header grouping (`gi`), `"New Messages"` / `"Today"` dividers, and `ArrowUp` last-message
+    editing (`N5`) on main-channel messages only.
+    """
+    if "m.relates_to" not in js_text and "threadSupport" not in js_text:
+        return None
+
+    qq_re = re.compile(
+        r"([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)=>\{var ([A-Za-z0-9_$]+),([A-Za-z0-9_$]+);"
+        r"return\(\(\3=\2\.getRelation\(\)\)==null\?void 0:\3\.rel_type\)===([A-Za-z0-9_$]+)\.Annotation"
+        r"\|\|\(\(\4=\2\.getRelation\(\)\)==null\?void 0:\4\.rel_type\)===\5\.Replace\}"
+    )
+    patched, qq_n = qq_re.subn(
+        r"\1=\2=>{var \3=\2.getRelation(),\4=\3==null?void 0:\3.rel_type;"
+        r"return \4===\5.Annotation||\4===\5.Replace||\4===\5.Thread}",
+        js_text,
+    )
+    if qq_n != 1:
+        sys.exit(f"build_pewter_web: expected 1 Cinny relation-filter predicate (Qq), found {qq_n}")
+
+    n5_re = re.compile(
+        r'(\["m\.relates_to"\][^{}]*?&&)\(!([A-Za-z0-9_$]+)\|\|\2===([A-Za-z0-9_$]+)\.Thread\)(&&)'
+    )
+    patched, n5_n = n5_re.subn(r"\1(!\2)\4", patched)
+    if n5_n != 1:
+        sys.exit(f"build_pewter_web: expected 1 Cinny ArrowUp edit predicate (N5), found {n5_n}")
+
+    return patched
+
+
+def install_assets(src_assets: Path, out_assets: Path, *, symlink: bool) -> dict[str, str]:
+    if out_assets.exists() or out_assets.is_symlink():
+        if out_assets.is_dir() and not out_assets.is_symlink():
+            shutil.rmtree(out_assets)
+        else:
+            out_assets.unlink()
+    out_assets.mkdir(parents=True, exist_ok=True)
+
+    renames: dict[str, str] = {}
+    for item in sorted(src_assets.iterdir()):
+        if item.is_file() and item.name.startswith("index-") and item.name.endswith(".js"):
+            raw_js = item.read_text(encoding="utf-8")
+            patched_js = patch_cinny_main_bundle(raw_js)
+            if patched_js is not None:
+                digest = hashlib.sha256(patched_js.encode("utf-8")).hexdigest()[:8]
+                new_name = f"{item.stem}-pewter-{digest}.js"
+                (out_assets / new_name).write_text(patched_js, encoding="utf-8")
+                renames[item.name] = new_name
+                continue
+
+        dest = out_assets / item.name
+        if symlink:
+            dest.symlink_to(item)
+        elif item.is_dir():
+            shutil.copytree(item, dest)
+        else:
+            shutil.copy2(item, dest)
+    return renames
+
+
+def rewrite_index_html(
+    src_html: str,
+    *,
+    include_katex: bool = False,
+    asset_renames: dict[str, str] | None = None,
+) -> str:
     html = src_html
+    for old_name, new_name in (asset_renames or {}).items():
+        old_ref = f"/assets/{old_name}"
+        if old_ref not in html:
+            sys.exit(f"build_pewter_web: expected {old_ref} in index.html")
+        html = html.replace(old_ref, f"/assets/{new_name}")
     html = re.sub(r"<title>[^<]*</title>", "<title>Pewter</title>", html, count=1)
     html = re.sub(r'<meta\s+name="name"\s+content="[^"]*"\s*/?>', '<meta name="name" content="Pewter" />', html)
     html = re.sub(
@@ -208,7 +285,7 @@ def main() -> None:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
 
-    skip = {"config.json", "manifest.json", "index.html", "netlify.toml"}
+    skip = {"config.json", "manifest.json", "index.html", "netlify.toml", "assets"}
     for item in src.iterdir():
         if item.name in skip:
             continue
@@ -225,6 +302,8 @@ def main() -> None:
         else:
             shutil.copy2(item, dest)
 
+    asset_renames = install_assets(src / "assets", out / "assets", symlink=args.symlink)
+
     if args.katex_tarball is not None:
         install_katex(args.katex_tarball, out)
 
@@ -238,6 +317,7 @@ def main() -> None:
     rewritten_html = rewrite_index_html(
         (src / "index.html").read_text(encoding="utf-8"),
         include_katex=args.katex_tarball is not None,
+        asset_renames=asset_renames,
     )
     (out / "index.html").write_text(rewritten_html, encoding="utf-8")
 

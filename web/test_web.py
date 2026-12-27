@@ -494,6 +494,71 @@ class PewterWebTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("DICTATE_FEED_OK", res.stdout)
 
+    def test_main_bundle_thread_reply_filter_and_cache_busted_filename(self):
+        sample_js = (
+            'const Cn={Annotation:"m.annotation",Replace:"m.replace",Thread:"m.thread"},'
+            'Wn={RoomMessage:"m.room.message"},Fr={Text:"m.text",Emote:"m.emote",Notice:"m.notice"},'
+            'N5=(t,e)=>{var i;const n=e.getContent(),r=(i=n["m.relates_to"])==null?void 0:i.rel_type;'
+            'return e.getSender()===t.getUserId()&&(!r||r===Cn.Thread)&&e.getType()===Wn.RoomMessage&&'
+            '(n.msgtype===Fr.Text||n.msgtype===Fr.Emote||n.msgtype===Fr.Notice)},'
+            'Qq=t=>{var e,n;return((e=t.getRelation())==null?void 0:e.rel_type)===Cn.Annotation||'
+            '((n=t.getRelation())==null?void 0:n.rel_type)===Cn.Replace};'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cinny = root / "cinny"
+            (cinny / "assets").mkdir(parents=True)
+            (cinny / "assets" / "index-abc.css").write_text(f"._silver{{{FAKE_SILVER_BLOCK}}}", encoding="utf-8")
+            (cinny / "assets" / "index-abc.js").write_text(sample_js, encoding="utf-8")
+            (cinny / "assets" / "chunk-xyz.js").write_text("export const x=1;", encoding="utf-8")
+            (cinny / "index.html").write_text(
+                '<!DOCTYPE html><html><head><title>Cinny</title>'
+                '<script type="module" crossorigin src="/assets/index-abc.js"></script>'
+                '<link rel="stylesheet" crossorigin href="/assets/index-abc.css">'
+                '</head><body id="appBody"><script>window.global ||= window;</script></body></html>',
+                encoding="utf-8",
+            )
+            out = root / "out"
+            sys_argv = sys.argv
+            try:
+                sys.argv = [
+                    "build_pewter_web.py",
+                    "--cinny-dist", str(cinny),
+                    "--config", str(WEB_DIR / "config.json"),
+                    "--manifest", str(WEB_DIR / "manifest.json"),
+                    "--favicon", str(WEB_DIR / "favicon.svg"),
+                    "--init-js", str(WEB_DIR / "pewter-init.js"),
+                    "--out", str(out),
+                    "--symlink",
+                ]
+                bpw.main()
+            finally:
+                sys.argv = sys_argv
+
+            html = (out / "index.html").read_text(encoding="utf-8")
+            self.assertNotIn("/assets/index-abc.js", html)
+            patched_files = list((out / "assets").glob("index-abc-pewter-*.js"))
+            self.assertEqual(len(patched_files), 1)
+            self.assertFalse(patched_files[0].is_symlink())
+            self.assertTrue((out / "assets" / "chunk-xyz.js").is_symlink())
+            self.assertIn(f'/assets/{patched_files[0].name}', html)
+
+            if shutil.which("node"):
+                check_js = (
+                    patched_files[0].read_text(encoding="utf-8")
+                    + "\nconst mkEv=(rel)=>({getSender:()=>'@s:p',getType:()=>'m.room.message',"
+                    + "getContent:()=>({msgtype:'m.text',...(rel?{'m.relates_to':{rel_type:rel}}:{} )}),"
+                    + "getRelation:()=>rel?{rel_type:rel}:null});"
+                    + "const cli={getUserId:()=>'@s:p'};"
+                    + "if(Qq(mkEv(null))!==false) process.exit(2);"
+                    + "if(Qq(mkEv('m.thread'))!==true) process.exit(3);"
+                    + "if(Qq(mkEv('m.annotation'))!==true) process.exit(4);"
+                    + "if(N5(cli, mkEv(null))!==true) process.exit(5);"
+                    + "if(N5(cli, mkEv('m.thread'))!==false) process.exit(6);"
+                )
+                r = subprocess.run(["node", "-e", check_js], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

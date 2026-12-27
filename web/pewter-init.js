@@ -1862,6 +1862,7 @@
       '.pt-avatar[data-loaded="1"]{background-color:transparent !important;}',
       '.pt-avatar[data-loaded="1"] .pt-ico{visibility:hidden;}',
       '.pt-avatar-img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;border-radius:inherit;}',
+      '[data-message-id][data-pewter-thread-reply="1"]{display:none !important;}',
 
       /* --- sidebar thread tree (Background container, NavItem idiom) -------- */
       '.pewter-thread-tree{margin:.125rem 0 .375rem;padding:0;user-select:none;color:var(--pt-on-bg);}',
@@ -4121,7 +4122,6 @@
             if (!rootInfo) {
               nativeRow = findCinnyThreadIndicator(msgEl, mid);
               if (nativeRow) {
-                // Cinny's own row already says "Thread ↳ …": make it open the drawer, add nothing.
                 parentRootId = nativeRow.getAttribute('data-event-id');
                 replyToRoot.set(mid, parentRootId);
                 hookCinnyThreadIndicator(nativeRow);
@@ -4130,9 +4130,22 @@
               }
             }
 
+            // Belt-and-suspenders fallback alongside build_pewter_web.py's `Qq` filter:
+            // hide any `m.thread` reply row from the main room timeline while keeping root pills.
+            if (!rootInfo && parentRootId) {
+              if (msgEl.getAttribute('data-pewter-thread-reply') !== '1') {
+                msgEl.setAttribute('data-pewter-thread-reply', '1');
+              }
+              var staleBadge = msgEl.querySelector('[data-pewter-msg-thread]');
+              if (staleBadge) staleBadge.remove();
+              return;
+            }
+            if (msgEl.hasAttribute('data-pewter-thread-reply')) {
+              msgEl.removeAttribute('data-pewter-thread-reply');
+            }
+
             var existingBadge = msgEl.querySelector('[data-pewter-msg-thread]');
-            var parentInfo = parentRootId ? byRoot.get(parentRootId) : null;
-            var needsBadge = !!rootInfo || (!!parentRootId && !nativeRow);
+            var needsBadge = !!rootInfo;
             if (!needsBadge) {
               if (existingBadge) existingBadge.remove();
               return;
