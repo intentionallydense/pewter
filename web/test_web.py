@@ -559,6 +559,447 @@ class PewterWebTests(unittest.TestCase):
                 r = subprocess.run(["node", "-e", check_js], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
+    def test_thread_media_captions_file_cards_and_composer_parity(self):
+        init_path = WEB_DIR / "pewter-init.js"
+        script = r"""
+        const fs = require('fs');
+        const code = fs.readFileSync(__INIT_PATH__, 'utf8');
+        global.window = global;
+        window.location = { origin: 'https://pewter.intentiondense.net', host: 'pewter.intentiondense.net', pathname: '/home/%23research%3Apewter.intentiondense.net/' };
+        const store = new Map([
+          ['cinny_access_token', 'tok_thread'],
+          ['cinny_user_id', '@sylvia:pewter.intentiondense.net'],
+          ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+        ]);
+        window.localStorage = {
+          get length() { return store.size; },
+          key: (i) => Array.from(store.keys())[i],
+          getItem: (k) => store.has(k) ? store.get(k) : null,
+          setItem: (k, v) => store.set(k, String(v)),
+          removeItem: (k) => store.delete(k),
+        };
+        window.navigator = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0; rv:133.0) Gecko/20100101 Firefox/133.0', maxTouchPoints: 0 };
+        global.URL.createObjectURL = () => 'blob:https://pewter.intentiondense.net/fake-blob';
+        global.URL.revokeObjectURL = () => {};
+        window.Image = class {
+          set src(_v) {
+            this.naturalWidth = 1200;
+            this.naturalHeight = 800;
+            if (this.onload) setTimeout(() => this.onload(), 1);
+          }
+        };
+        window.addEventListener = () => {};
+        window.getComputedStyle = () => ({ display: 'block', flexDirection: 'row' });
+        window.MutationObserver = class { observe() {} };
+
+        function parseSimpleHtml(htmlStr, mkEl, mkText) {
+          const root = mkEl('div');
+          const stack = [root];
+          const tagRe = /<!--[\s\S]*?-->|<\/([A-Za-z0-9-]+)\s*>|<([A-Za-z0-9-]+)([^>]*?)(\/?)>|([^<]+)/g;
+          let m;
+          const voidTags = new Set(['INPUT', 'IMG', 'BR', 'HR', 'LINK', 'META', 'PATH', 'RECT', 'CIRCLE']);
+          while ((m = tagRe.exec(String(htmlStr || ''))) !== null) {
+            if (m[1]) {
+              const closeTag = m[1].toUpperCase();
+              while (stack.length > 1 && stack[stack.length - 1].tagName !== closeTag) stack.pop();
+              if (stack.length > 1) stack.pop();
+            } else if (m[2]) {
+              const el = mkEl(m[2]);
+              const attrStr = m[3] || '';
+              const attrRe = /([A-Za-z0-9_:-]+)(?:="([^"]*)")?/g;
+              let am;
+              while ((am = attrRe.exec(attrStr)) !== null) {
+                const k = am[1];
+                const v = am[2] !== undefined ? am[2] : '';
+                if (k === 'class') el.className = v;
+                else if (k === 'id') el.id = v;
+                else el.setAttribute(k, v);
+              }
+              stack[stack.length - 1].appendChild(el);
+              if (!m[4] && !voidTags.has(el.tagName)) stack.push(el);
+            } else if (m[5]) {
+              stack[stack.length - 1].appendChild(mkText(m[5]));
+            }
+          }
+          return root;
+        }
+
+        function matchesSel(el, sel, scopeRoot) {
+          if (!el || el.nodeType !== 1) return false;
+          sel = sel.trim();
+          if (sel.startsWith(':scope >')) {
+            if (el.parentElement !== scopeRoot) return false;
+            sel = sel.slice(8).trim();
+          }
+          if (sel.startsWith('#')) return el.id === sel.slice(1);
+          if (sel.startsWith('.')) return (el.className || '').split(/\s+/).includes(sel.slice(1));
+          const tagAttrM = sel.match(/^([A-Za-z0-9-]+)?\[([A-Za-z0-9_:-]+)(?:="([^"]*)")?\]$/);
+          if (tagAttrM) {
+            if (tagAttrM[1] && el.tagName !== tagAttrM[1].toUpperCase()) return false;
+            if (!el.hasAttribute(tagAttrM[2])) return false;
+            return tagAttrM[3] === undefined ? true : el.getAttribute(tagAttrM[2]) === tagAttrM[3];
+          }
+          return el.tagName === sel.toUpperCase();
+        }
+
+        const mkText = (t) => ({ nodeType: 3, nodeValue: String(t), get textContent() { return this.nodeValue; } });
+        const mkEl = (tag) => {
+          const el = {
+            tagName: tag.toUpperCase(),
+            nodeType: 1,
+            id: '',
+            className: '',
+            value: '',
+            disabled: false,
+            scrollTop: 0,
+            scrollHeight: 48,
+            clientHeight: 400,
+            children: [],
+            childNodes: [],
+            listeners: {},
+            style: { setProperty() {} },
+            dataset: {},
+            classList: {
+              add(c) { const s = new Set((el.className || '').split(/\s+/).filter(Boolean)); s.add(c); el.className = Array.from(s).join(' '); },
+              remove(c) { el.className = (el.className || '').split(/\s+/).filter(x => x && x !== c).join(' '); },
+            },
+            attributes: new Map(),
+            setAttribute(k, v) {
+              if (k === 'id') this.id = String(v);
+              if (k === 'class') this.className = String(v);
+              this.attributes.set(k, String(v));
+            },
+            getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; },
+            hasAttribute(k) { return this.attributes.has(k); },
+            removeAttribute(k) { this.attributes.delete(k); },
+            appendChild(c) {
+              if (!c) return c;
+              if (c.tagName === 'FRAG') {
+                for (const ch of c.childNodes.slice()) this.appendChild(ch);
+                return c;
+              }
+              c.parentElement = this;
+              c.parentNode = this;
+              this.childNodes.push(c);
+              if (c.nodeType === 1) this.children.push(c);
+              return c;
+            },
+            insertBefore(n) { return this.appendChild(n); },
+            replaceChild(n, o) {
+              const ci = this.children.indexOf(o);
+              if (ci >= 0) this.children[ci] = n;
+              const ni = this.childNodes.indexOf(o);
+              if (ni >= 0) this.childNodes[ni] = n;
+              n.parentElement = this;
+              n.parentNode = this;
+            },
+            removeChild(c) {
+              this.children = this.children.filter(x => x !== c);
+              this.childNodes = this.childNodes.filter(x => x !== c);
+            },
+            remove() { if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); },
+            contains(target) {
+              let cur = target;
+              while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+              return false;
+            },
+            closest(sel) {
+              let cur = this;
+              while (cur && cur.nodeType === 1) {
+                if (matchesSel(cur, sel, cur.parentElement)) return cur;
+                cur = cur.parentElement;
+              }
+              return null;
+            },
+            addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+            dispatchEvent(ev) { (this.listeners[ev.type] || []).forEach(fn => fn(ev)); return !ev.defaultPrevented; },
+            click() { this.dispatchEvent({ type: 'click', target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} }); },
+            focus() {},
+            setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+            querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+            querySelectorAll(sel) {
+              const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+              const out = [];
+              const walk = (n) => {
+                for (const c of n.children || []) {
+                  if (parts.some(p => matchesSel(c, p, this))) out.push(c);
+                  walk(c);
+                }
+              };
+              walk(this);
+              return out;
+            },
+            get textContent() {
+              return this.childNodes.map(c => c.textContent || '').join('');
+            },
+            set textContent(v) {
+              this.children = [];
+              this.childNodes = [mkText(v)];
+            },
+            set innerHTML(h) {
+              this.children = [];
+              this.childNodes = [];
+              if (!h) return;
+              const parsed = parseSimpleHtml(h, mkEl, mkText);
+              for (const ch of parsed.childNodes.slice()) this.appendChild(ch);
+            },
+            get innerHTML() { return ''; },
+            get firstElementChild() { return this.children[0] || null; },
+            get lastElementChild() { return this.children[this.children.length - 1] || null; },
+            get firstChild() { return this.childNodes[0] || null; },
+          };
+          return el;
+        };
+
+        window.DOMParser = class {
+          parseFromString(s) {
+            return { body: parseSimpleHtml(s, mkEl, mkText) };
+          }
+        };
+
+        const sentRequests = [];
+        window.fetch = async (url, init) => {
+          sentRequests.push({ url, init });
+          if (url.includes('/_pewter/dictate/events')) return new Promise(() => {});
+          if (url.includes('/directory/room/')) return { ok: true, status: 200, json: async () => ({ room_id: '!res:pewter.intentiondense.net' }) };
+          if (url.includes('/joined_members')) return {
+            ok: true, status: 200,
+            json: async () => ({
+              joined: {
+                '@sylvia:pewter.intentiondense.net': { display_name: 'sylvia' },
+                '@weft:pewter.intentiondense.net': { display_name: 'Weft' },
+                '@mica:pewter.intentiondense.net': { display_name: 'Mica' },
+              }
+            })
+          };
+          if (url.includes('/m.room.pinned_events')) return { ok: true, status: 200, json: async () => ({ pinned: ['$root1'] }) };
+          if (url.includes('/threads')) return {
+            ok: true, status: 200,
+            json: async () => ({
+              chunk: [{
+                event_id: '$root1', sender: '@mica:pewter.intentiondense.net', origin_server_ts: 1000, type: 'm.room.message',
+                content: { msgtype: 'm.text', body: '🕰️ **Clock ring**' },
+                unsigned: { 'm.relations': { 'm.thread': { count: 3, latest_event: { event_id: '$rep3', origin_server_ts: 4000, sender: '@sylvia:pewter.intentiondense.net' } } } }
+              }]
+            })
+          };
+          if (url.includes('/event/%24root1')) return {
+            ok: true, status: 200,
+            json: async () => ({
+              event_id: '$root1', sender: '@mica:pewter.intentiondense.net', origin_server_ts: 1000, type: 'm.room.message',
+              content: { msgtype: 'm.text', body: '🕰️ **Clock ring**' }
+            })
+          };
+          if (url.includes('/relations/%24root1/m.thread')) return {
+            ok: true, status: 200,
+            json: async () => ({
+              chunk: [
+                {
+                  event_id: '$rep1', sender: '@mica:pewter.intentiondense.net', origin_server_ts: 2000, type: 'm.room.message',
+                  content: {
+                    msgtype: 'm.image',
+                    filename: 'c29_03_summary.png',
+                    body: 'Simplified **plain-English** chart summary',
+                    format: 'org.matrix.custom.html',
+                    formatted_body: '<p>Simplified <strong>plain-English</strong> chart summary</p>',
+                    url: 'mxc://pewter.intentiondense.net/img999',
+                    info: { mimetype: 'image/png', size: 2300000, w: 3024, h: 1964 },
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$root1' }
+                  }
+                },
+                {
+                  event_id: '$rep2', sender: '@mica:pewter.intentiondense.net', origin_server_ts: 3000, type: 'm.room.message',
+                  content: {
+                    msgtype: 'm.file',
+                    filename: 'c29_03_report.md',
+                    body: 'c29_03_report.md',
+                    url: 'mxc://pewter.intentiondense.net/doc888',
+                    info: { mimetype: 'text/markdown', size: 14336 },
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$root1' }
+                  }
+                },
+                {
+                  event_id: '$rep3', sender: '@sylvia:pewter.intentiondense.net', origin_server_ts: 4000, type: 'm.room.message',
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'my earlier reply',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$root1' }
+                  }
+                }
+              ]
+            })
+          };
+          if (url.includes('/_matrix/client/v1/media/thumbnail/')) {
+            return { ok: true, status: 200, blob: async () => ({ size: 100 }) };
+          }
+          if (url.includes('/_matrix/client/v1/media/download/pewter.intentiondense.net/doc888')) {
+            return { ok: true, status: 200, text: async () => '# Report Heading\n\nAll clean!', blob: async () => ({ size: 32 }) };
+          }
+          if (url.includes('/_matrix/media/v3/upload')) {
+            return { ok: true, status: 200, json: async () => ({ content_uri: 'mxc://pewter.intentiondense.net/uploaded123' }) };
+          }
+          if (url.includes('/send/m.room.message/')) {
+            return { ok: true, status: 200, json: async () => ({ event_id: '$newSent1' }) };
+          }
+          return { ok: true, status: 200, json: async () => ({}), blob: async () => ({ size: 10 }) };
+        };
+
+        const qa = mkEl('div');
+        qa.setAttribute('data-index', '0');
+        const anchor = mkEl('a');
+        anchor.setAttribute('href', '/home/%23research%3Apewter.intentiondense.net');
+        anchor.textContent = 'research';
+        qa.appendChild(anchor);
+        const body = mkEl('body');
+        body.appendChild(qa);
+
+        global.document = {
+          readyState: 'complete',
+          visibilityState: 'hidden',
+          title: 'Pewter',
+          head: mkEl('head'),
+          body,
+          documentElement: mkEl('html'),
+          createElement: mkEl,
+          createTextNode: mkText,
+          createDocumentFragment: () => mkEl('frag'),
+          getElementById: (id) => body.querySelector('#' + id) || document.head.querySelector('#' + id),
+          querySelector: (sel) => body.querySelector(sel),
+          querySelectorAll: (sel) => sel === '[data-index] a[href]' ? [anchor] : body.querySelectorAll(sel),
+          addEventListener: () => {},
+        };
+
+        eval(code);
+
+        setTimeout(async () => {
+          const cardBtn = qa.querySelector('.pewter-thread-card');
+          if (!cardBtn) { console.error('NO_THREAD_CARD'); process.exit(2); }
+          cardBtn.click();
+          await new Promise(r => setTimeout(r, 40));
+
+          const drawer = document.getElementById('pewter-thread-drawer');
+          // 1. Verify caption on m.image is preserved & thumbnail endpoint used + bounded width
+          const cap = drawer.querySelector('.pt-media-caption');
+          if (!cap || !cap.textContent.includes('Simplified plain-English chart summary')) {
+            console.error('MISSING_IMAGE_CAPTION', cap && cap.textContent);
+            process.exit(3);
+          }
+          const imgBtn = drawer.querySelector('.pt-img-btn');
+          const imgEl = imgBtn && imgBtn.querySelector('img');
+          if (!imgEl || imgEl.style.width !== '542px' || imgEl.style.aspectRatio !== '3024 / 1964') {
+            console.error('UNBOUNDED_IMAGE_WIDTH', imgEl && imgEl.style);
+            process.exit(4);
+          }
+          const thumbCall = sentRequests.find(x => x.url.includes('/_matrix/client/v1/media/thumbnail/pewter.intentiondense.net/img999?width=1100&height=800&method=scale'));
+          if (!thumbCall) {
+            console.error('MISSING_SCALED_THUMBNAIL_FETCH');
+            process.exit(5);
+          }
+
+          // 2. Verify m.file renders as a card with View & Save buttons + Markdown preview works
+          const fileCard = drawer.querySelector('.pt-file-card');
+          const viewBtn = fileCard && fileCard.querySelector('[data-pt-file-view]');
+          const dlBtn = fileCard && fileCard.querySelector('[data-pt-file-dl]');
+          if (!fileCard || !fileCard.textContent.includes('c29_03_report.md') || !fileCard.textContent.includes('14 KB') || !viewBtn || !dlBtn) {
+            console.error('BAD_FILE_CARD', fileCard && fileCard.textContent);
+            process.exit(6);
+          }
+          viewBtn.click();
+          await new Promise(r => setTimeout(r, 25));
+          const lb = document.getElementById('pewter-lightbox');
+          if (!lb || lb.getAttribute('data-open') !== '1' || !lb.textContent.includes('Report Heading')) {
+            console.error('BAD_MD_LIGHTBOX_PREVIEW', lb && lb.textContent);
+            process.exit(7);
+          }
+
+          // 3. Verify composer parity: [+] attach, [mic] voice, @mention autocomplete, Cmd+B bold, ArrowUp edit, and captioned paste upload!
+          const attachBtn = drawer.querySelector('[data-pt-attach]');
+          const micBtn = drawer.querySelector('[data-pt-mic]');
+          const inputEl = drawer.querySelector('[data-pt-input]');
+          if (!attachBtn || !micBtn || !inputEl) {
+            console.error('MISSING_COMPOSER_CONTROLS');
+            process.exit(8);
+          }
+
+          // ArrowUp on empty composer loads own last reply ('$rep3') into edit mode
+          inputEl.value = '';
+          inputEl.dispatchEvent({ type: 'keydown', key: 'ArrowUp', preventDefault() { this.defaultPrevented = true; } });
+          if (inputEl.value !== 'my earlier reply') {
+            console.error('ARROW_UP_EDIT_FAILED', inputEl.value);
+            process.exit(9);
+          }
+          // Escape cancels edit mode without closing thread drawer
+          inputEl.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+          if (inputEl.value !== '' || !document.body.className.includes('pewter-thread-drawer-open')) {
+            console.error('ESC_CANCEL_EDIT_FAILED', inputEl.value, document.body.className);
+            process.exit(10);
+          }
+
+          // @mention autocomplete (@we + Tab -> @weft ) & Cmd+B bold
+          inputEl.value = 'Hey @we';
+          inputEl.selectionStart = inputEl.selectionEnd = 7;
+          inputEl.dispatchEvent({ type: 'input' });
+          inputEl.dispatchEvent({ type: 'keydown', key: 'Tab', preventDefault() { this.defaultPrevented = true; } });
+          if (inputEl.value !== 'Hey @weft ') {
+            console.error('MENTION_AUTOCOMPLETE_FAILED', inputEl.value);
+            process.exit(11);
+          }
+          inputEl.value = 'Hey @weft nice';
+          inputEl.selectionStart = 10;
+          inputEl.selectionEnd = 14;
+          let cmdBPrevented = false;
+          inputEl.dispatchEvent({ type: 'keydown', key: 'b', metaKey: true, preventDefault() { cmdBPrevented = true; } });
+          if (!cmdBPrevented || inputEl.value !== 'Hey @weft **nice**') {
+            console.error('CMD_B_BOLD_FAILED', cmdBPrevented, inputEl.value);
+            process.exit(12);
+          }
+
+          // Paste an image into composer -> queues attachment chip -> Enter sends MSC2530 captioned m.image in thread!
+          const fakeFile = { name: 'image.png', size: 4096, type: 'image/png' };
+          inputEl.dispatchEvent({
+            type: 'paste',
+            clipboardData: { items: [{ kind: 'file', getAsFile: () => fakeFile }] },
+            preventDefault() {}
+          });
+          const chip = drawer.querySelector('.pt-attach-chip');
+          if (!chip || !chip.textContent.includes('4 KB')) {
+            console.error('MISSING_ATTACH_CHIP', chip && chip.textContent);
+            process.exit(13);
+          }
+          inputEl.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+          await new Promise(r => setTimeout(r, 40));
+
+          const uploadCall = sentRequests.find(x => x.url.includes('/_matrix/media/v3/upload?filename=paste-'));
+          const msgCall = sentRequests.find(x => x.url.includes('/send/m.room.message/'));
+          if (!uploadCall || !msgCall) {
+            console.error('MISSING_UPLOAD_OR_SEND', !!uploadCall, !!msgCall);
+            process.exit(14);
+          }
+          const sentBody = JSON.parse(msgCall.init.body);
+          if (
+            sentBody.msgtype !== 'm.image' ||
+            sentBody.body !== 'Hey @weft **nice**' ||
+            !sentBody.filename.startsWith('paste-') ||
+            !sentBody.formatted_body.includes('<strong>nice</strong>') ||
+            !sentBody['m.mentions'].user_ids.includes('@weft:pewter.intentiondense.net') ||
+            sentBody['m.relates_to'].rel_type !== 'm.thread' ||
+            sentBody['m.relates_to'].event_id !== '$root1' ||
+            sentBody.info.w !== 1200 ||
+            sentBody.info.h !== 800
+          ) {
+            console.error('BAD_MSC2530_PAYLOAD', sentBody);
+            process.exit(15);
+          }
+
+          console.log('THREAD_MEDIA_AND_COMPOSER_OK');
+          process.exit(0);
+        }, 60);
+        """.replace("__INIT_PATH__", json.dumps(str(init_path)))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("THREAD_MEDIA_AND_COMPOSER_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
