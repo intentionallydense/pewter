@@ -45,8 +45,10 @@ import unicodedata
 
 SETTINGS_TYPE = "net.intentiondense.pewter.wake"
 QUIET_TYPE = "net.intentiondense.pewter.quiet"
+JOB_TYPE = "net.intentiondense.pewter.job"
 RATE_N, RATE_WINDOW = 6, 600
 HOP_LIMIT = 3
+JOB_HOP_LIMIT = 20      # inside an active net.intentiondense.pewter.job thread (strictly contained to room|thread_root)
 THREAD_S = 7 * 86400   # a thread the agent posted in stays "personal" for a week
 CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
 ROOM_HOP_S = 1800       # room/thread hop count resets after 30 min idle so rooms never wedge forever
@@ -106,8 +108,8 @@ class Engine:
         self.s = state or {}
         self._now = 0.0
         self.directory = config.get("directory_room")     # room id (the service resolves an alias)
-        for k in ("idx", "hops", "ev_hops", "quiet", "names", "aliases", "power", "members", "room_members", "creators",
-                  "kinds", "carry", "typing"):
+        for k in ("idx", "hops", "ev_hops", "quiet", "jobs", "ligand_threads", "names", "aliases", "power", "members",
+                  "room_members", "creators", "kinds", "carry", "typing"):
             self.s.setdefault(k, {})
         self.s.setdefault("agents", {})
         for a in config["agents"]:
@@ -326,6 +328,12 @@ class Engine:
             self.s["power"][room] = {"users": c.get("users", {}), "default": c.get("users_default", 0)}
         elif t == QUIET_TYPE:
             self.s["quiet"][room] = bool(c.get("quiet"))
+        elif t == JOB_TYPE and isinstance(ev.get("state_key"), str) and ev["state_key"].startswith("$"):
+            scope = room + "|" + ev["state_key"]
+            if c.get("state") in ("running", "paused"):
+                self.s["jobs"][scope] = {"state": c["state"], "project": c.get("project"), "swarm_id": c.get("swarm_id")}
+            else:
+                self.s["jobs"].pop(scope, None)
         elif t == "m.room.member" and room in self.s["room_members"]:
             uid = ev.get("state_key")
             if isinstance(uid, str) and uid.startswith("@"):
@@ -359,6 +367,18 @@ class Engine:
         A["read"][room] = max(A["read"].get(room, 0), i)
         A["woken"][room] = max(A["woken"].get(room, 0), i)
 
+    def _ligand_spawns(self, agent: str, body: str) -> list[str]:
+        """Extract `@ligand:<project>` targets, excluding `@ligand:<homeserver>` plain MXID mentions."""
+        hs = agent.split(":", 1)[1] if ":" in agent else ""
+        raw = list(dict.fromkeys(LIGAND.findall(body or "")))
+        return [p for p in raw if p != hs]
+
+    def _is_ligand_agent(self, agent: str) -> bool:
+        acfg = self.cfg["agents"].get(agent) or {}
+        if "ligand" in acfg:
+            return bool(acfg["ligand"])
+        return localpart(agent) == "ligand"
+
     def _hops(self, room, ev) -> int:
         """Memoised per event, so every agent's sync of the same event agrees."""
         eid = ev["event_id"]
@@ -366,6 +386,7 @@ class Engine:
             return self.s["ev_hops"][eid]
         rel = ev.get("content", {}).get("m.relates_to") or {}
         scope = room + "|" + (rel.get("event_id", "") if rel.get("rel_type") == "m.thread" else "")
+        in_running_job = (self.s["jobs"].get(scope) or {}).get("state") == "running"
         sender = ev["sender"]
         raw_prev = self.s["hops"].get(scope)
         if isinstance(raw_prev, dict) and raw_prev.get("at", -1e18) > self._now - ROOM_HOP_S:
@@ -376,7 +397,17 @@ class Engine:
             h = 0
         else:
             carried = self.s["carry"].get(sender)
-            fresh = carried["h"] if carried and carried["at"] > self._now - CARRY_S else 0
+            if carried and carried["at"] > self._now - CARRY_S:
+                # Inside an active job thread, don't let cross-thread carry inflate internal hops,
+                # while outside that job thread carry still blocks escape >= HOP_LIMIT (containment).
+                if in_running_job and carried.get("scope") == scope:
+                    fresh = carried["h"]
+                elif in_running_job:
+                    fresh = min(carried["h"], prev_h)
+                else:
+                    fresh = carried["h"]
+            else:
+                fresh = 0
             if prev_sender == sender and prev_h >= 1 and fresh <= prev_h:
                 h = prev_h
             else:
@@ -397,7 +428,9 @@ class Engine:
                      and c.get("msgtype") != "m.notice" and "body" in c)
         hops = self._hops(room, ev) if countable else None
         rel = c.get("m.relates_to") or {}
+        thread_root = rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else eid
         thread = room + "|" + rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else None
+        job_scope = room + "|" + thread_root
         if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
             if countable and thread:        # remember threads the agent has posted in (a human reply there is personal)
                 A.setdefault("threads", {})[thread] = now
@@ -406,8 +439,16 @@ class Engine:
             A["read"][room] = max(A["read"].get(room, 0), i)
             A["woken"][room] = max(A["woken"].get(room, 0), i)
             return
+        spawns = self._ligand_spawns(agent, c.get("body", "")) if countable else []
+        is_lig = self._is_ligand_agent(agent)
+        job_info = self.s["jobs"].get(job_scope)
+        tracked_entry = self.s["ligand_threads"].get(thread) if thread else None
+        if isinstance(tracked_entry, (int, float)):
+            tracked_entry = {"projects": [], "at": float(tracked_entry)}
+        tracked_lig_thread = bool(tracked_entry and tracked_entry.get("at", -1e18) > now - THREAD_S)
+        bypass_cursor = bool(spawns) or (is_lig and (bool(job_info) or tracked_lig_thread))
         if (not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room)
-                or (self._latch_until_read(agent) and A["woken"].get(room, 0) > A["read"].get(room, 0))):
+                or (not bypass_cursor and self._latch_until_read(agent) and A["woken"].get(room, 0) > A["read"].get(room, 0))):
             return
         ts = ev.get("origin_server_ts")
         if ts is not None and ts / 1000 < now - self.stale:
@@ -419,23 +460,44 @@ class Engine:
         why = []
         if dm:
             why.append("dm")
-        if self._mentions(agent, c):
+        if self._mentions(agent, c) or (is_lig and spawns):
             why.append("mention")
         if self._room_mention(c) and self.is_human(sender) and not dm:
             why.append("room")
-        if thread and self.is_human(sender) and A.get("threads", {}).get(thread, -1e18) > now - THREAD_S:
+        if thread and self.is_human(sender) and (
+            A.get("threads", {}).get(thread, -1e18) > now - THREAD_S or (is_lig and (tracked_lig_thread or bool(job_info)))
+        ):
             why.append("thread")             # a person answering in a thread I'm part of (Sylvia waited 30 min, 12-26)
+        if is_lig and thread and job_info and job_info.get("state") == "running" and "thread" not in why and "mention" not in why:
+            why.append("thread")
         if setting != "mentions" and not dm:
             why.append("channel")
         if not why:
             return
-        item = {"room": room, "event_id": eid, "idx": i, "sender": sender, "ts": ev.get("origin_server_ts"), "reasons": why}
-        spawns = list(dict.fromkeys(LIGAND.findall(c.get("body", ""))))
+        if spawns and is_lig:
+            A.setdefault("threads", {})[job_scope] = now
+            prev_p = (self.s["ligand_threads"].get(job_scope) or {}).get("projects", []) if isinstance(self.s["ligand_threads"].get(job_scope), dict) else []
+            self.s["ligand_threads"][job_scope] = {"projects": list(dict.fromkeys([*prev_p, *spawns])), "at": now}
+        elif tracked_lig_thread and is_lig:
+            self.s["ligand_threads"][thread]["at"] = now
+        thread_projects = list(dict.fromkeys([
+            *spawns,
+            *((tracked_entry or {}).get("projects") or []),
+            *([job_info["project"]] if job_info and job_info.get("project") else []),
+        ]))
+        item = {"room": room, "event_id": eid, "idx": i, "sender": sender, "thread": thread_root,
+                "ts": ev.get("origin_server_ts"), "reasons": why}
+        if thread_projects:
+            item["projects"] = thread_projects
+        if bypass_cursor:
+            item["cursor_bypass"] = True
         if spawns:
-            item["ligand"] = {"projects": spawns, "allowed": ligand_spawn_allowed(self.power(room, sender))}
+            item["ligand"] = {"projects": spawns, "allowed": ligand_spawn_allowed(self.power(room, sender)),
+                              "room": room, "event_id": eid, "sender": sender, "thread": thread_root}
         # this message woke (or would wake) the agent: its next post anywhere continues the chain
-        self.s["carry"][agent] = {"h": hops, "at": now}
-        if not self.is_human(sender) and hops >= HOP_LIMIT:
+        self.s["carry"][agent] = {"h": hops, "at": now, "scope": job_scope}
+        hop_cap = JOB_HOP_LIMIT if (thread and job_info and job_info.get("state") == "running") else HOP_LIMIT
+        if not self.is_human(sender) and hops >= hop_cap:
             self._log(agent, now, "suppressed", "hops", [item], why)
             return
         # a mention, DM or @room is for the agent personally: wake now even in a digest room (Sylvia waited 30 min, 12-26)
@@ -548,7 +610,8 @@ class Engine:
                 if not w or w["due"] > now:
                     continue
                 items = [it for it in w["items"]
-                         if (it["room"] in A["invites"] if it.get("invite") else it["idx"] > A["read"].get(it["room"], 0))]
+                         if (it["room"] in A["invites"] if it.get("invite")
+                             else (it.get("cursor_bypass") or "ligand" in it or it["idx"] > A["read"].get(it["room"], 0)))]
                 if not items:
                     A[slot] = None
                     self._log(agent, now, "read", None, w["items"], w["reasons"])
@@ -610,8 +673,12 @@ class Engine:
         if held:
             text += f" ({held} earlier wake(s) held back by the rate limit)"
         ligand = [it["ligand"] for it in items if "ligand" in it]
+        events = [{"room": it["room"], "event_id": it["event_id"], "sender": it["sender"], "thread": it.get("thread"),
+                   **({"projects": it["projects"]} if it.get("projects") else {})}
+                  for it in items if not it.get("invite")]
         return {"agent": agent, "text": text, "reasons": reasons, "digest": digest, "rooms": list(per.values()),
-                "held_before": held, **({"ligand": ligand} if ligand else {}), **({"invites": invites} if invites else {})}
+                "events": events, "held_before": held, **({"ligand": ligand} if ligand else {}),
+                **({"invites": invites} if invites else {})}
 
     def _log(self, agent, now, status, why, items, reasons):
         log = self.s["agents"][agent]["log"]
@@ -634,6 +701,10 @@ class Engine:
         for room, t in list(self.s["typing"].items()):
             if t.get("at", 0) < self._now - TYPING_TTL:
                 del self.s["typing"][room]
+        for sc, ent in list(self.s["ligand_threads"].items()):
+            at = ent.get("at", 0) if isinstance(ent, dict) else float(ent)
+            if at < self._now - THREAD_S:
+                del self.s["ligand_threads"][sc]
         eh = self.s["ev_hops"]
         if len(eh) > KEEP_EVENTS:
             for eid in list(eh)[:len(eh) - KEEP_EVENTS]:

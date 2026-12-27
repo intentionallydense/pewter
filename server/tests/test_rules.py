@@ -1,8 +1,8 @@
 """The wake rules engine, fed hand-made /sync responses with a fake clock."""
 import unittest
 
-from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, QUIET_TYPE, RATE_N, ROOM_HOP_S, SETTINGS_TYPE,
-                         Engine, clean, ligand_spawn_allowed, parse_wake)
+from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, JOB_HOP_LIMIT, JOB_TYPE, QUIET_TYPE, RATE_N,
+                         ROOM_HOP_S, SETTINGS_TYPE, Engine, clean, ligand_spawn_allowed, parse_wake)
 
 S = ":pewter.test"
 ADM, MICA, WEFT, BEE, LUNA = (f"@{n}{S}" for n in ("admin", "mica", "weft", "bee", "luna"))
@@ -372,11 +372,13 @@ class Guards(Sim):
         self.sync(BEE, {GEN: {"timeline": [pl]}})
         e1 = self.post(GEN, WEFT, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
         [j] = self.due()
-        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True}])
+        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True, "room": GEN,
+                                        "event_id": e1["event_id"], "sender": WEFT, "thread": e1["event_id"]}])
         self.mark_read(BEE, GEN, e1)
-        self.post(GEN, MICA, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))   # mica: PL default 0 here
+        e2 = self.post(GEN, MICA, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))   # mica: PL default 0 here
         [j] = self.due()
-        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": False}])
+        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": False, "room": GEN,
+                                        "event_id": e2["event_id"], "sender": MICA, "thread": e2["event_id"]}])
 
     def test_bidi_in_room_name_cleaned(self):
         room = f"!evil{S}"
@@ -404,9 +406,10 @@ class Creators(Sim):
         self.assertEqual(self.e.power(GEN, ADM), CREATOR_PL)
         self.assertEqual(self.e.power(GEN, WEFT), CREATOR_PL)
         self.assertEqual(self.e.power(GEN, MICA), 0)
-        self.post(GEN, ADM, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
+        e1 = self.post(GEN, ADM, "@bee @ligand:board go", mentions=[BEE], to=(BEE,))
         [j] = self.due()
-        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True}])
+        self.assertEqual(j["ligand"], [{"projects": ["board"], "allowed": True, "room": GEN,
+                                        "event_id": e1["event_id"], "sender": ADM, "thread": e1["event_id"]}])
 
     def test_v11_creator_is_just_a_power_level(self):
         self.sync(BEE, {GEN: {"state": [create_ev(ADM, version="11", extra=[MICA]), self.PL]}})
@@ -590,3 +593,79 @@ class ObserverIsolation(Sim):
         self.sync(self.ARGON, {GEN: {"timeline": [leave_ev]}})
         self.post(GEN, ADM, "after argon left", to=(self.ARGON,))
         self.assertEqual(self.jobs(self.ARGON), [])
+
+
+class LigandAndJobThreads(Sim):
+    """Pewter #jobs -> ligand wake fields, cursor-independent spawn/thread delivery, and
+    per-thread JOB_HOP_LIMIT=20 strictly contained to active net.intentiondense.pewter.job threads."""
+    LIG = f"@ligand{S}"
+    EMBER = f"@ligand-ember{S}"
+    FERN = f"@ligand-fern{S}"
+
+    def setUp(self):
+        super().setUp()
+        for a in (self.LIG, self.EMBER, self.FERN):
+            self.cfg["agents"][a] = {"default_wake": "mentions", "sink": {"type": "command", "argv": ["ligand-pewter-wake"]}}
+            self.e._agent(a)
+            self.sync(a, {GEN: {"state": [{"type": "m.room.power_levels", "state_key": "",
+                                           "content": {"users": {ADM: 100, WEFT: 50, self.LIG: 25}, "users_default": 0}}]},
+                          LAB: {}}, initial=True)
+
+    def test_spawn_wakes_with_empty_m_mentions_and_bypasses_shared_read_cursor(self):
+        # Cinny sends `"m.mentions": {"user_ids": []}` on `@ligand:ligand ...` because `:ligand` is a project slug.
+        root = self.post(GEN, ADM, "@ligand:ligand fix preview refresh", mentions=[], to=(self.LIG,))
+        # Even if another ligand session calls pewter_read and moves m.fully_read past `root` during debounce:
+        self.mark_read(self.LIG, GEN, root)
+        [j] = self.jobs(self.LIG)
+        self.assertEqual(j["ligand"], [{"projects": ["ligand"], "allowed": True, "room": GEN,
+                                        "event_id": root["event_id"], "sender": ADM, "thread": root["event_id"]}])
+
+        # Plain MXID mention `@ligand:pewter.test` must NOT treat the homeserver domain as a project slug.
+        plain = self.post(GEN, ADM, f"hey {self.LIG} check inbox", mentions=[self.LIG], to=(self.LIG,))
+        [j_plain] = self.jobs(self.LIG)
+        self.assertNotIn("ligand", j_plain)
+        self.mark_read(self.LIG, GEN, plain)
+
+        # Follow-up human reply in that thread (without repeating `@ligand:ligand`) wakes @ligand
+        # even if m.fully_read advances or an earlier thread wasn't read yet!
+        follow = self.post(GEN, ADM, "also check web/board.js line 412", mentions=[],
+                           thread=root["event_id"], to=(self.LIG,))
+        self.mark_read(self.LIG, GEN, follow)
+        [j_follow] = self.jobs(self.LIG)
+        self.assertIn("thread", j_follow["reasons"])
+        self.assertEqual(j_follow["events"], [{"room": GEN, "event_id": follow["event_id"], "sender": ADM,
+                                               "thread": root["event_id"], "projects": ["ligand"]}])
+
+    def test_job_thread_20_hop_budget_and_strict_containment(self):
+        root = self.post(GEN, ADM, "@ligand:ligand fan out", mentions=[], to=(self.LIG, self.EMBER, self.FERN))
+        _ = self.due()
+        job_ev = {"event_id": "$job1", "type": JOB_TYPE, "state_key": root["event_id"], "sender": self.LIG,
+                  "content": {"swarm_id": "swm_1", "project": "ligand", "state": "running"}}
+        for a in (self.LIG, self.EMBER, self.FERN, BEE):
+            self.sync(a, {GEN: {"state": [job_ev]}})
+
+        # Inside the active job thread, ember <-> fern can exchange > 3 hops (up to JOB_HOP_LIMIT - 1 = 19 wakes)
+        for step in range(8):
+            speaker = self.EMBER if step % 2 == 0 else self.FERN
+            target = self.FERN if step % 2 == 0 else self.EMBER
+            self.post(GEN, speaker, f"step {step} @{target.split(':')[0][1:]}", mentions=[target],
+                      thread=root["event_id"], to=(self.EMBER, self.FERN))
+            woken = self.jobs(target)
+            self.assertEqual(len(woken), 1, f"expected wake at job hop {step + 1}")
+            self.mark_read(target, GEN, woken[0]["events"][-1]["event_id"])
+
+        # Strict containment: FERN is now at hop >= 8 inside the job thread; trying to ping BEE
+        # outside that thread (in LAB or main timeline of GEN) MUST be suppressed by HOP_LIMIT = 3!
+        self.post(LAB, self.FERN, "@bee escape attempt", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.jobs(BEE), [])
+        self.post(GEN, self.FERN, "@bee main timeline escape", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.jobs(BEE), [])
+
+        # Once the job state transitions to `paused` (or `ended`), the 3-hop cap returns immediately
+        paused_ev = {**job_ev, "event_id": "$job2", "content": {**job_ev["content"], "state": "paused"}}
+        for a in (self.LIG, self.EMBER, self.FERN):
+            self.sync(a, {GEN: {"state": [paused_ev]}})
+        self.post(GEN, self.EMBER, "@ligand-fern while paused", mentions=[self.FERN],
+                  thread=root["event_id"], to=(self.EMBER, self.FERN))
+        self.assertEqual(self.jobs(self.FERN), [])
+        self.assertEqual(JOB_HOP_LIMIT, 20)
