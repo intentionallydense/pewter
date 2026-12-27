@@ -183,7 +183,25 @@ def patch_cinny_main_bundle(js_text: str) -> str | None:
     return patched
 
 
+def _rewrite_js_asset_refs(text: str, renames: dict[str, str]) -> str:
+    if not renames:
+        return text
+    alts = "|".join(re.escape(old) for old in sorted(renames, key=len, reverse=True))
+    pat = re.compile(rf'(?<=[/"\'`])({alts})(?=["\'`?])')
+    return pat.sub(lambda m: renames[m.group(1)], text)
+
+
 def install_assets(src_assets: Path, out_assets: Path, *, symlink: bool) -> dict[str, str]:
+    """Install `assets/`, cache-busting any patched bundle and every chunk referencing it.
+
+    Cinny's Vite build uses `vite-plugin-top-level-await` (`__tla`) and circular ESM imports
+    between the main entry bundle (`index-<hash>.js`, exporting enums like `qR.Sas`) and lazy
+    chunks (`index-<crypto>.js`, `ReactPrism-*.js`, `pdf-*.js`) under `/assets/` (`Cache-Control:
+    immutable`). Every chunk in the reverse-dependency closure of a patched bundle must receive a
+    fresh `-pewter-<digest>.js` filename and have all forward + reverse chunk specifiers
+    (`from"./..."`, `import("./...")`, and `__vite__mapDeps` `"assets/..."`) rewritten together so
+    browsers load one coherent ESM singleton graph and bypass stale immutable cache entries.
+    """
     if out_assets.exists() or out_assets.is_symlink():
         if out_assets.is_dir() and not out_assets.is_symlink():
             shutil.rmtree(out_assets)
@@ -191,17 +209,46 @@ def install_assets(src_assets: Path, out_assets: Path, *, symlink: bool) -> dict
             out_assets.unlink()
     out_assets.mkdir(parents=True, exist_ok=True)
 
-    renames: dict[str, str] = {}
-    for item in sorted(src_assets.iterdir()):
-        if item.is_file() and item.name.startswith("index-") and item.name.endswith(".js"):
+    items = sorted(src_assets.iterdir())
+    js_texts: dict[str, str] = {}
+    patched_names: set[str] = set()
+    for item in items:
+        if item.is_file() and item.name.endswith(".js"):
             raw_js = item.read_text(encoding="utf-8")
-            patched_js = patch_cinny_main_bundle(raw_js)
-            if patched_js is not None:
-                digest = hashlib.sha256(patched_js.encode("utf-8")).hexdigest()[:8]
-                new_name = f"{item.stem}-pewter-{digest}.js"
-                (out_assets / new_name).write_text(patched_js, encoding="utf-8")
-                renames[item.name] = new_name
-                continue
+            if item.name.startswith("index-"):
+                patched_js = patch_cinny_main_bundle(raw_js)
+                if patched_js is not None:
+                    js_texts[item.name] = patched_js
+                    patched_names.add(item.name)
+                    continue
+            js_texts[item.name] = raw_js
+
+    dirty: set[str] = set(patched_names)
+    if dirty:
+        changed = True
+        while changed:
+            changed = False
+            for candidate, text in js_texts.items():
+                if candidate in dirty:
+                    continue
+                if any(d in text for d in dirty):
+                    dirty.add(candidate)
+                    changed = True
+
+    renames: dict[str, str] = {}
+    if dirty:
+        h = hashlib.sha256()
+        for name in sorted(dirty):
+            h.update(name.encode("utf-8") + b"\0" + js_texts[name].encode("utf-8") + b"\0")
+        digest = h.hexdigest()[:8]
+        renames = {name: f"{Path(name).stem}-pewter-{digest}.js" for name in sorted(dirty)}
+
+    for item in items:
+        if item.name in renames:
+            new_name = renames[item.name]
+            rewritten_js = _rewrite_js_asset_refs(js_texts[item.name], renames)
+            (out_assets / new_name).write_text(rewritten_js, encoding="utf-8")
+            continue
 
         dest = out_assets / item.name
         if symlink:
@@ -210,6 +257,16 @@ def install_assets(src_assets: Path, out_assets: Path, *, symlink: bool) -> dict
             shutil.copytree(item, dest)
         else:
             shutil.copy2(item, dest)
+
+    if renames:
+        for out_js in sorted(out_assets.glob("*.js")):
+            body = out_js.read_text(encoding="utf-8")
+            for old_name in renames:
+                if old_name in body:
+                    sys.exit(
+                        f"build_pewter_web: dangling reference to {old_name} inside {out_js.name}"
+                    )
+
     return renames
 
 
@@ -220,11 +277,20 @@ def rewrite_index_html(
     asset_renames: dict[str, str] | None = None,
 ) -> str:
     html = src_html
-    for old_name, new_name in (asset_renames or {}).items():
-        old_ref = f"/assets/{old_name}"
-        if old_ref not in html:
-            sys.exit(f"build_pewter_web: expected {old_ref} in index.html")
-        html = html.replace(old_ref, f"/assets/{new_name}")
+    if asset_renames:
+        replaced_any = False
+        for old_name, new_name in asset_renames.items():
+            old_ref = f"/assets/{old_name}"
+            if old_ref in html:
+                html = html.replace(old_ref, f"/assets/{new_name}")
+                replaced_any = True
+        if not replaced_any:
+            sys.exit(
+                f"build_pewter_web: expected at least one renamed entry bundle in index.html ({list(asset_renames)})"
+            )
+        for old_name in asset_renames:
+            if old_name in html:
+                sys.exit(f"build_pewter_web: dangling reference to {old_name} in index.html")
     html = re.sub(r"<title>[^<]*</title>", "<title>Pewter</title>", html, count=1)
     html = re.sub(r'<meta\s+name="name"\s+content="[^"]*"\s*/?>', '<meta name="name" content="Pewter" />', html)
     html = re.sub(

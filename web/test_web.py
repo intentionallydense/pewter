@@ -496,6 +496,8 @@ class PewterWebTests(unittest.TestCase):
 
     def test_main_bundle_thread_reply_filter_and_cache_busted_filename(self):
         sample_js = (
+            'const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/ReactPrism-p123.js","assets/ReactPrism-p123.css"])))=>i.map(i=>d[i]);'
+            'let qR;'
             'const Cn={Annotation:"m.annotation",Replace:"m.replace",Thread:"m.thread"},'
             'Wn={RoomMessage:"m.room.message"},Fr={Text:"m.text",Emote:"m.emote",Notice:"m.notice"},'
             'N5=(t,e)=>{var i;const n=e.getContent(),r=(i=n["m.relates_to"])==null?void 0:i.rel_type;'
@@ -503,14 +505,35 @@ class PewterWebTests(unittest.TestCase):
             '(n.msgtype===Fr.Text||n.msgtype===Fr.Emote||n.msgtype===Fr.Notice)},'
             'Qq=t=>{var e,n;return((e=t.getRelation())==null?void 0:e.rel_type)===Cn.Annotation||'
             '((n=t.getRelation())==null?void 0:n.rel_type)===Cn.Replace};'
+            'const CKe=(async()=>{qR={Sas:"m.sas.v1"};})();'
+            'export async function bootCrypto(){await CKe;const m=await import("./index-crypto1.js");'
+            'const p=await import("./ReactPrism-p123.js");const d=await import("./pdf-d456.js");'
+            'return {sas:m.initRustCrypto(),prism:p.default,pdf:await d.loadLeaf(),deps:__vite__mapDeps([0,1])};}'
+            'export{qR as V,CKe as __tla,Qq,N5};'
         )
+        crypto_chunk = (
+            'import{V as W}from"./index-abc.js";'
+            'var rs={[W.Sas]:0};'
+            'export function initRustCrypto(){return rs["m.sas.v1"]===0?W.Sas:"bad";}'
+        )
+        prism_chunk = 'import{V}from"./index-abc.js";export default V.Sas;'
+        pdf_chunk = (
+            'const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/index-abc.js","assets/index-abc.css"])))=>i.map(i=>d[i]);'
+            'import{V}from"./index-abc.js";'
+            'export async function loadLeaf(){const m=await import("./index-abc.js");'
+            'const lf=await import("./index-leaf9.js");return [V.Sas,m.V.Sas,lf.leaf,__vite__mapDeps([0])[0]];}'
+        )
+        leaf_chunk = 'export const leaf="leaf-ok";'
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cinny = root / "cinny"
             (cinny / "assets").mkdir(parents=True)
             (cinny / "assets" / "index-abc.css").write_text(f"._silver{{{FAKE_SILVER_BLOCK}}}", encoding="utf-8")
             (cinny / "assets" / "index-abc.js").write_text(sample_js, encoding="utf-8")
-            (cinny / "assets" / "chunk-xyz.js").write_text("export const x=1;", encoding="utf-8")
+            (cinny / "assets" / "index-crypto1.js").write_text(crypto_chunk, encoding="utf-8")
+            (cinny / "assets" / "ReactPrism-p123.js").write_text(prism_chunk, encoding="utf-8")
+            (cinny / "assets" / "pdf-d456.js").write_text(pdf_chunk, encoding="utf-8")
+            (cinny / "assets" / "index-leaf9.js").write_text(leaf_chunk, encoding="utf-8")
             (cinny / "index.html").write_text(
                 '<!DOCTYPE html><html><head><title>Cinny</title>'
                 '<script type="module" crossorigin src="/assets/index-abc.js"></script>'
@@ -538,25 +561,42 @@ class PewterWebTests(unittest.TestCase):
             html = (out / "index.html").read_text(encoding="utf-8")
             self.assertNotIn("/assets/index-abc.js", html)
             patched_files = list((out / "assets").glob("index-abc-pewter-*.js"))
+            crypto_files = list((out / "assets").glob("index-crypto1-pewter-*.js"))
+            prism_files = list((out / "assets").glob("ReactPrism-p123-pewter-*.js"))
+            pdf_files = list((out / "assets").glob("pdf-d456-pewter-*.js"))
             self.assertEqual(len(patched_files), 1)
+            self.assertEqual(len(crypto_files), 1)
+            self.assertEqual(len(prism_files), 1)
+            self.assertEqual(len(pdf_files), 1)
             self.assertFalse(patched_files[0].is_symlink())
-            self.assertTrue((out / "assets" / "chunk-xyz.js").is_symlink())
+            self.assertFalse(crypto_files[0].is_symlink())
+            # Unrelated leaf chunk with zero references to dirty chunks stays an unchanged symlink:
+            self.assertTrue((out / "assets" / "index-leaf9.js").is_symlink())
+            self.assertFalse((out / "assets" / "index-abc.js").exists())
+            self.assertFalse((out / "assets" / "index-crypto1.js").exists())
             self.assertIn(f'/assets/{patched_files[0].name}', html)
 
             if shutil.which("node"):
-                check_js = (
-                    patched_files[0].read_text(encoding="utf-8")
-                    + "\nconst mkEv=(rel)=>({getSender:()=>'@s:p',getType:()=>'m.room.message',"
-                    + "getContent:()=>({msgtype:'m.text',...(rel?{'m.relates_to':{rel_type:rel}}:{} )}),"
-                    + "getRelation:()=>rel?{rel_type:rel}:null});"
-                    + "const cli={getUserId:()=>'@s:p'};"
-                    + "if(Qq(mkEv(null))!==false) process.exit(2);"
-                    + "if(Qq(mkEv('m.thread'))!==true) process.exit(3);"
-                    + "if(Qq(mkEv('m.annotation'))!==true) process.exit(4);"
-                    + "if(N5(cli, mkEv(null))!==true) process.exit(5);"
-                    + "if(N5(cli, mkEv('m.thread'))!==false) process.exit(6);"
+                esm_runner = (
+                    f"import {{ pathToFileURL }} from 'node:url';\n"
+                    f"const mod = await import(pathToFileURL({json.dumps(str(patched_files[0]))}).href);\n"
+                    "await mod.__tla;\n"
+                    "const res = await mod.bootCrypto();\n"
+                    "if (res.sas !== 'm.sas.v1' || res.prism !== 'm.sas.v1') process.exit(7);\n"
+                    "if (res.pdf[0] !== 'm.sas.v1' || res.pdf[1] !== 'm.sas.v1' || res.pdf[2] !== 'leaf-ok') process.exit(8);\n"
+                    f"if (res.pdf[3] !== 'assets/{patched_files[0].name}') process.exit(9);\n"
+                    f"if (res.deps[0] !== 'assets/{prism_files[0].name}') process.exit(10);\n"
+                    "const mkEv=(rel)=>({getSender:()=>'@s:p',getType:()=>'m.room.message',"
+                    "getContent:()=>({msgtype:'m.text',...(rel?{'m.relates_to':{rel_type:rel}}:{} )}),"
+                    "getRelation:()=>rel?{rel_type:rel}:null});\n"
+                    "const cli={getUserId:()=>'@s:p'};\n"
+                    "if(mod.Qq(mkEv(null))!==false) process.exit(2);\n"
+                    "if(mod.Qq(mkEv('m.thread'))!==true) process.exit(3);\n"
+                    "if(mod.Qq(mkEv('m.annotation'))!==true) process.exit(4);\n"
+                    "if(mod.N5(cli, mkEv(null))!==true) process.exit(5);\n"
+                    "if(mod.N5(cli, mkEv('m.thread'))!==false) process.exit(6);\n"
                 )
-                r = subprocess.run(["node", "-e", check_js], capture_output=True, text=True)
+                r = subprocess.run(["node", "--input-type=module", "-e", esm_runner], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
