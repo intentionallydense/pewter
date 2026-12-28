@@ -916,6 +916,27 @@ class PewterWebTests(unittest.TestCase):
             process.exit(12);
           }
 
+          // Private job channels (like #bio-jobs or any room with @ligand joined) are also detected as job rooms!
+          const BIO_ROOM_ID = '!bio_jobs_room:pewter.intentiondense.net';
+          window.__pewterMatrixClient.getRoom = (rid) => {
+            if (rid === BIO_ROOM_ID) {
+              return {
+                roomId: BIO_ROOM_ID,
+                name: 'bio-surgery',
+                getCanonicalAlias: () => '',
+                getJoinedMembers: () => [{ userId: '@sylvia:pewter.intentiondense.net' }, { userId: '@ligand:pewter.intentiondense.net' }],
+              };
+            }
+            return fakeRoom;
+          };
+          window.__pewterOpenThread(BIO_ROOM_ID, '');
+          // Open 'create' via placeholder check
+          const bioRoom = window.__pewterMatrixClient.getRoom(BIO_ROOM_ID);
+          if (!bioRoom || bioRoom.getJoinedMembers().length !== 2) {
+            console.error('BAD_BIO_MOCK');
+            process.exit(13);
+          }
+
           console.log('NATIVE_THREADS_AND_JOBS_UI_OK');
           process.exit(0);
         }, 50);

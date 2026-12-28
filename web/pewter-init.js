@@ -2122,16 +2122,43 @@
     return s || 'running';
   }
 
+  function isLigandMemberId(uid) {
+    return typeof uid === 'string' && /^@ligand(?:-[^:]+)?:/i.test(uid);
+  }
+
+  function isJobsAliasOrName(s) {
+    if (!s || typeof s !== 'string') return false;
+    return /(?:^|#)(?:[\w.-]+-)?jobs(?::|$)/i.test(s.trim());
+  }
+
   function isJobsRoom(roomId) {
     var meta = roomIdToMeta.get(roomId);
     var al = (meta && meta.alias) || '';
-    var nm = ((meta && meta.name) || '').toLowerCase();
-    if (al.indexOf('#jobs:') === 0 || al === '#jobs' || nm === 'jobs') return true;
+    var nm = (meta && meta.name) || '';
+    if (isJobsAliasOrName(al) || isJobsAliasOrName(nm)) return true;
+    var cachedMembers = roomMembersCache.get(roomId);
+    if (cachedMembers) {
+      var mIter = cachedMembers.keys();
+      for (var step = mIter.next(); !step.done; step = mIter.next()) {
+        if (isLigandMemberId(step.value)) return true;
+      }
+    } else if (roomId && !roomMembersLoaded.has(roomId) && !roomMembersInflight.has(roomId)) {
+      ensureRoomMembers(roomId).then(function () {
+        renderMountedThreadSlots(false);
+      });
+    }
     var cli = window.__pewterMatrixClient;
     var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
     if (room) {
       var canon = typeof room.getCanonicalAlias === 'function' ? room.getCanonicalAlias() || '' : '';
-      if (canon.indexOf('#jobs:') === 0 || String(room.name || '').toLowerCase() === 'jobs') return true;
+      if (isJobsAliasOrName(canon) || isJobsAliasOrName(String(room.name || ''))) return true;
+      if (typeof room.getJoinedMembers === 'function') {
+        var jms = room.getJoinedMembers() || [];
+        for (var i = 0; i < jms.length; i += 1) {
+          var uid = jms[i] && (jms[i].userId || jms[i].user_id);
+          if (isLigandMemberId(uid)) return true;
+        }
+      }
     }
     return false;
   }
@@ -3066,10 +3093,13 @@
     pill.appendChild(label);
     bar.appendChild(pill);
 
-    if (job.project) {
+    var projText = job.project ? '@ligand:' + String(job.project) : '';
+    var folderText = String(job.cwd || job.folder || job.path || '');
+    if (projText || folderText) {
       var proj = document.createElement('span');
       proj.className = 'pt-job-proj';
-      proj.textContent = '@ligand:' + String(job.project);
+      proj.textContent = projText && folderText ? projText + ' → ' + folderText : projText || folderText;
+      if (folderText) proj.title = folderText;
       bar.appendChild(proj);
     }
 
@@ -3219,6 +3249,7 @@
     var listTotal = rec && rec.items ? rec.items.length : 0;
     var busyJob = job ? roomJobsInflight.has(roomId + '|' + rootId) : false;
 
+    var jobFolder = job ? String(job.cwd || job.folder || job.path || '') : '';
     var sig = [
       mode,
       roomId,
@@ -3230,6 +3261,7 @@
       listTotal,
       jobUi,
       jobMetrics,
+      jobFolder,
       busyJob ? 'b1' : 'b0',
       errMsg,
     ].join('|');
