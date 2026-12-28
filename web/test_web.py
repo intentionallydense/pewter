@@ -894,15 +894,30 @@ class PewterWebTests(unittest.TestCase):
             process.exit(9);
           }
 
-          // Click sidebar '+' (New thread) -> switches to 'create' mode with @ligand:<project> chips, and __pewterAfterSend pins & opens new root!
+          // Click sidebar '+' (New thread) -> switches to 'create' mode with @ligand:<project> chips + folder picker,
+          // attaches net.intentiondense.pewter.folder via __pewterSendThreadId, and __pewterAfterSend pins & opens new root!
           const addBtn = qa.querySelector('.pewter-thread-add');
           addBtn.click();
-          await new Promise(r => setTimeout(r, 20));
+          await new Promise(r => setTimeout(r, 25));
           if (window.__pewterViewMode(ROOM_ID) !== 'create' || !createSlot.querySelector('[data-pt-starter-project="ligand"]')) {
             console.error('BAD_CREATE_SLOT');
             process.exit(10);
           }
-          await window.__pewterAfterSend(ROOM_ID, null, 'm.room.message', { msgtype: 'm.text', body: '@ligand:ligand ship it' }, Promise.resolve({ event_id: '$newJob2' }));
+          const folderToggle = createSlot.querySelector('[data-pt-folder-toggle]');
+          if (!folderToggle) { console.error('NO_FOLDER_TOGGLE'); process.exit(10); }
+          folderToggle.click();
+          await new Promise(r => setTimeout(r, 25));
+          const folderInput = createSlot.querySelector('.pt-folder-input');
+          const folderApply = createSlot.querySelector('[data-pt-folder-apply]');
+          folderInput.value = '~/src/bio-pipeline/';
+          folderApply.click();
+          const msgContent = { msgtype: 'm.text', body: '@ligand:ligand ship it' };
+          const sendTid = window.__pewterSendThreadId(ROOM_ID, 'm.room.message', msgContent);
+          if (sendTid || msgContent['net.intentiondense.pewter.folder'] !== 'src/bio-pipeline') {
+            console.error('MISSING_FOLDER_CONTENT_KEY', sendTid, msgContent);
+            process.exit(10);
+          }
+          await window.__pewterAfterSend(ROOM_ID, null, 'm.room.message', msgContent, Promise.resolve({ event_id: '$newJob2' }));
           await new Promise(r => setTimeout(r, 30));
           if (!pinnedEvents.includes('$newJob2') || window.__pewterActiveRootId(ROOM_ID) !== '$newJob2') {
             console.error('CREATE_TO_THREAD_TRANSITION_FAILED', pinnedEvents, window.__pewterActiveRootId(ROOM_ID));

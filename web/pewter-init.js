@@ -1761,6 +1761,9 @@
    * ========================================================================== */
 
   var JOB_STATE_TYPE = 'net.intentiondense.pewter.job';
+  var JOB_FOLDER_KEY = 'net.intentiondense.pewter.folder';
+  var roomProjectsCache = new Map(); // roomId -> { projects: [...], canPickFolder: bool, loaded: bool }
+  var roomDirsCache = new Map(); // roomId + '|' + relPath -> { dirs: [...], error: '' }
   var aliasToRoomId = new Map();
   var roomIdToMeta = new Map(); // roomId -> { alias: '#...', name: '...' }
   var roomMembersCache = new Map(); // roomId -> Map<userId, displayName>
@@ -1791,6 +1794,9 @@
     topbarSig: '',
     listSig: '',
     createSig: '',
+    selectedFolder: '',
+    folderBrowserOpen: false,
+    folderBrowsePath: '',
     jobTimerId: null,
     syncScheduled: false,
   };
@@ -1988,6 +1994,15 @@
         'padding:0 .75rem;border-radius:.5rem;background:var(--pt-primary);color:var(--pt-on-primary);' +
         'font-size:.875rem;line-height:1.125rem;font-weight:500;}',
       '.pt-text-btn:hover,.pt-text-btn:focus-visible{background:var(--pt-primary-hover);}',
+      '.pt-folder-box{display:flex;flex-direction:column;gap:.375rem;margin-top:.5rem;padding:.5rem .625rem;' +
+        'border-radius:.5rem;border:1px solid var(--pt-surface-line);background:var(--pt-surface);text-align:left;width:100%;max-width:28rem;}',
+      '.pt-folder-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;font-size:.75rem;}',
+      '.pt-folder-active{display:inline-flex;align-items:center;gap:.35rem;padding:.15rem .45rem;border-radius:.375rem;' +
+        'background:var(--pt-sv);color:var(--pt-on-sv);font-family:monospace;font-size:.75rem;}',
+      '.pt-folder-input-row{display:flex;align-items:center;gap:.375rem;}',
+      '.pt-folder-input{flex:1;min-width:0;padding:.25rem .45rem;border-radius:.375rem;border:1px solid var(--pt-sv-line);' +
+        'background:var(--pt-bg);color:var(--pt-on-bg);font-family:monospace;font-size:.75rem;}',
+      '.pt-folder-dirs{display:flex;flex-wrap:wrap;gap:.25rem;max-height:7.5rem;overflow-y:auto;padding-top:.125rem;}',
     ].join('');
     (document.head || document.documentElement).appendChild(st);
   }
@@ -2092,7 +2107,11 @@
     var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
     if (room && room.currentState && typeof room.currentState.getStateEvents === 'function') {
       var stEv = room.currentState.getStateEvents(JOB_STATE_TYPE, rootId);
-      var stContent = stEv && typeof stEv.getContent === 'function' ? stEv.getContent() : null;
+      var stSender = stEv && (typeof stEv.getSender === 'function' ? stEv.getSender() : stEv.sender);
+      var stContent =
+        stEv && (!stSender || isLigandMemberId(stSender)) && typeof stEv.getContent === 'function'
+          ? stEv.getContent()
+          : null;
       if (stContent && typeof stContent === 'object' && Object.keys(stContent).length > 0) {
         base = stContent;
       }
@@ -2699,7 +2718,12 @@
           rememberMember(rid, ev.state_key, ev.content.displayname || '', ev.content.avatar_url || null);
         } else if (ev.type === 'm.room.pinned_events') {
           roomDirty = true;
-        } else if (ev.type === JOB_STATE_TYPE && typeof ev.state_key === 'string' && ev.state_key.charAt(0) === '$') {
+        } else if (
+          ev.type === JOB_STATE_TYPE &&
+          typeof ev.state_key === 'string' &&
+          ev.state_key.charAt(0) === '$' &&
+          (!ev.sender || isLigandMemberId(ev.sender))
+        ) {
           rememberJobState(rid, ev.state_key, ev.content || null);
           jobsTouched = true;
           roomDirty = true;
@@ -2831,8 +2855,88 @@
     return !!(rel && rel.rel_type === 'm.thread' && rel.event_id === threadUiState.rootId);
   };
 
-  window.__pewterSendThreadId = function (roomId) {
-    return window.__pewterActiveRootId(roomId);
+  function cleanClientRelFolder(raw) {
+    var s = String(raw || '').trim().replace(/^~\/+/, '').replace(/^\/+|\/+$/g, '');
+    if (!s || s.length > 512 || /[\x00-\x1f\x7f\\]/.test(s)) return '';
+    var parts = s.split('/');
+    for (var i = 0; i < parts.length; i += 1) {
+      if (!parts[i] || parts[i] === '.' || parts[i] === '..') return '';
+    }
+    return s;
+  }
+
+  function loadJobsProjectsForRoom(roomId) {
+    if (!roomId || roomProjectsCache.has(roomId)) return;
+    var tok = storedAccessToken();
+    if (!tok) return;
+    roomProjectsCache.set(roomId, { projects: [{ name: 'ligand', folder: '~/src/ligand' }], canPickFolder: true, loaded: false });
+    (origFetch || window.fetch)
+      .call(window, '/_pewter/jobs/projects?room_id=' + encodeURIComponent(roomId), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + tok },
+      })
+      .then(function (r) {
+        return r.ok ? r.json() : null;
+      })
+      .then(function (d) {
+        if (!d || typeof d !== 'object') return;
+        var list = Array.isArray(d.projects) && d.projects.length ? d.projects : [{ name: 'ligand', folder: '~/src/ligand' }];
+        roomProjectsCache.set(roomId, {
+          projects: list,
+          canPickFolder: d.can_pick_folder !== false,
+          loaded: true,
+        });
+        renderMountedThreadSlots(true);
+      })
+      .catch(function () {});
+  }
+
+  function loadJobsDirsForRoom(roomId, relPath) {
+    var cleanRel = cleanClientRelFolder(relPath);
+    var key = roomId + '|' + cleanRel;
+    if (roomDirsCache.has(key)) return;
+    var tok = storedAccessToken();
+    if (!tok) return;
+    roomDirsCache.set(key, { dirs: null, error: '' });
+    (origFetch || window.fetch)
+      .call(
+        window,
+        '/_pewter/jobs/dirs?room_id=' + encodeURIComponent(roomId) + '&path=' + encodeURIComponent(cleanRel),
+        { method: 'GET', headers: { Authorization: 'Bearer ' + tok } }
+      )
+      .then(function (r) {
+        return r.json().then(function (j) {
+          return { ok: r.ok, data: j };
+        });
+      })
+      .then(function (res) {
+        if (!res.ok) {
+          roomDirsCache.set(key, { dirs: [], error: (res.data && res.data.error) || 'Folder list unavailable' });
+        } else {
+          var ds = Array.isArray(res.data && res.data.dirs) ? res.data.dirs : [];
+          roomDirsCache.set(key, { dirs: ds, error: '' });
+        }
+        renderMountedThreadSlots(true);
+      })
+      .catch(function () {
+        roomDirsCache.set(key, { dirs: [], error: 'Folder list not ready yet — type a ~/ relative path directly' });
+        renderMountedThreadSlots(true);
+      });
+  }
+
+  window.__pewterSendThreadId = function (roomId, evType, content) {
+    var activeRoot = window.__pewterActiveRootId(roomId);
+    if (
+      !activeRoot &&
+      evType === 'm.room.message' &&
+      content &&
+      typeof content === 'object' &&
+      threadUiState.selectedFolder &&
+      isJobsRoom(roomId)
+    ) {
+      content[JOB_FOLDER_KEY] = threadUiState.selectedFolder;
+    }
+    return activeRoot;
   };
 
   window.__pewterPlaceholder = function (roomId) {
@@ -2868,6 +2972,8 @@
           var newEid = res && res.event_id;
           if (!capturedCreate || !newEid) return;
           capturedCreate = false;
+          threadUiState.selectedFolder = '';
+          threadUiState.folderBrowserOpen = false;
           mxFetchJson(
             '/_matrix/client/v3/rooms/' +
               encodeURIComponent(roomId) +
@@ -3411,7 +3517,26 @@
     }
     var roomLabel = roomDisplayLabel(roomId);
     var jobsRoom = isJobsRoom(roomId);
-    var sig = roomId + '|' + roomLabel + '|' + (jobsRoom ? 'jobs' : 'std');
+    if (jobsRoom) loadJobsProjectsForRoom(roomId);
+    var projInfo = roomProjectsCache.get(roomId) || {
+      projects: [{ name: 'ligand', folder: '~/src/ligand' }],
+      canPickFolder: true,
+    };
+    var dirKey = roomId + '|' + threadUiState.folderBrowsePath;
+    if (jobsRoom && threadUiState.folderBrowserOpen && projInfo.canPickFolder) {
+      loadJobsDirsForRoom(roomId, threadUiState.folderBrowsePath);
+    }
+    var dirRec = roomDirsCache.get(dirKey);
+    var sig = [
+      roomId,
+      roomLabel,
+      jobsRoom ? 'jobs' : 'std',
+      threadUiState.selectedFolder,
+      threadUiState.folderBrowserOpen ? 'fb1' : 'fb0',
+      threadUiState.folderBrowsePath,
+      JSON.stringify(projInfo.projects),
+      dirRec ? JSON.stringify(dirRec) : '',
+    ].join('|');
     if (threadUiState.createSig === sig && slotEl.children.length > 0) return;
     threadUiState.createSig = sig;
 
@@ -3427,22 +3552,142 @@
         '<span class="pt-empty-title">Start a job thread in ' +
         escapeHtml(roomLabel) +
         '</span>' +
-        '<span>Mention a project below (for example <code>@ligand:ligand</code>) with what you want built or checked. ' +
-        'Follow-up messages, attachments, and voice notes stay inside this thread.</span>';
+        '<span>Pick a project (and optional sandboxed folder under <code>~/</code>) below, then send your prompt or attachment.</span>';
       var chips = document.createElement('div');
       chips.className = 'pt-starter-chips';
-      ['ligand', 'pewter'].forEach(function (proj) {
+      (projInfo.projects || []).forEach(function (item) {
+        var proj = typeof item === 'string' ? item : String((item && item.name) || 'ligand');
+        var pFolder = item && typeof item === 'object' && item.folder ? String(item.folder) : '';
         var chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'pt-starter-chip';
         chip.setAttribute('data-pt-starter-project', proj);
-        chip.textContent = '@ligand:' + proj;
+        chip.textContent = pFolder ? '@ligand:' + proj + ' (' + pFolder + ')' : '@ligand:' + proj;
         chip.addEventListener('click', function () {
           insertDictatedText('@ligand:' + proj + ' ', { submit: false });
         });
         chips.appendChild(chip);
       });
       card.appendChild(chips);
+
+      if (projInfo.canPickFolder) {
+        var fBox = document.createElement('div');
+        fBox.className = 'pt-folder-box';
+        fBox.setAttribute('data-pt-folder-picker', '1');
+
+        var fHead = document.createElement('div');
+        fHead.className = 'pt-folder-head';
+        if (threadUiState.selectedFolder) {
+          var badge = document.createElement('span');
+          badge.className = 'pt-folder-active';
+          badge.setAttribute('data-pt-selected-folder', threadUiState.selectedFolder);
+          badge.textContent = 'Folder: ~/' + threadUiState.selectedFolder + ' (sandboxed)';
+          fHead.appendChild(badge);
+
+          var clrBtn = document.createElement('button');
+          clrBtn.type = 'button';
+          clrBtn.className = 'pt-starter-chip';
+          clrBtn.textContent = 'Use project default';
+          clrBtn.addEventListener('click', function () {
+            threadUiState.selectedFolder = '';
+            renderMountedThreadSlots(true);
+          });
+          fHead.appendChild(clrBtn);
+        } else {
+          var dflt = document.createElement('span');
+          dflt.textContent = 'Folder: project default';
+          fHead.appendChild(dflt);
+        }
+
+        var toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'pt-starter-chip';
+        toggleBtn.setAttribute('data-pt-folder-toggle', '1');
+        toggleBtn.textContent = threadUiState.folderBrowserOpen ? 'Hide folders' : 'Choose ~/ folder…';
+        toggleBtn.addEventListener('click', function () {
+          threadUiState.folderBrowserOpen = !threadUiState.folderBrowserOpen;
+          renderMountedThreadSlots(true);
+        });
+        fHead.appendChild(toggleBtn);
+        fBox.appendChild(fHead);
+
+        if (threadUiState.folderBrowserOpen) {
+          var inRow = document.createElement('div');
+          inRow.className = 'pt-folder-input-row';
+          var fInput = document.createElement('input');
+          fInput.type = 'text';
+          fInput.className = 'pt-folder-input';
+          fInput.placeholder = 'Relative to ~/ (e.g. src/bio-pipeline)';
+          fInput.value = threadUiState.selectedFolder || threadUiState.folderBrowsePath || '';
+          var useBtn = document.createElement('button');
+          useBtn.type = 'button';
+          useBtn.className = 'pt-starter-chip';
+          useBtn.setAttribute('data-pt-folder-apply', '1');
+          useBtn.textContent = 'Select';
+          useBtn.addEventListener('click', function () {
+            var cleaned = cleanClientRelFolder(fInput.value);
+            if (cleaned) {
+              threadUiState.selectedFolder = cleaned;
+              renderMountedThreadSlots(true);
+            }
+          });
+          inRow.appendChild(fInput);
+          inRow.appendChild(useBtn);
+          fBox.appendChild(inRow);
+
+          var dirsRow = document.createElement('div');
+          dirsRow.className = 'pt-folder-dirs';
+          if (threadUiState.folderBrowsePath) {
+            var upParts = threadUiState.folderBrowsePath.split('/');
+            upParts.pop();
+            var parentRel = upParts.join('/');
+            var upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.className = 'pt-starter-chip';
+            upBtn.textContent = '↑ ~/' + parentRel;
+            upBtn.addEventListener('click', function () {
+              threadUiState.folderBrowsePath = parentRel;
+              renderMountedThreadSlots(true);
+            });
+            dirsRow.appendChild(upBtn);
+
+            var pickCurBtn = document.createElement('button');
+            pickCurBtn.type = 'button';
+            pickCurBtn.className = 'pt-starter-chip';
+            pickCurBtn.textContent = '✓ Use ~/' + threadUiState.folderBrowsePath;
+            pickCurBtn.addEventListener('click', function () {
+              threadUiState.selectedFolder = threadUiState.folderBrowsePath;
+              renderMountedThreadSlots(true);
+            });
+            dirsRow.appendChild(pickCurBtn);
+          }
+          if (dirRec && Array.isArray(dirRec.dirs)) {
+            dirRec.dirs.forEach(function (d) {
+              var dRel = cleanClientRelFolder(typeof d === 'string' ? d : (d && (d.path || d.name)) || '');
+              if (!dRel) return;
+              var dLabel = (d && d.name) || dRel.split('/').pop();
+              var dBtn = document.createElement('button');
+              dBtn.type = 'button';
+              dBtn.className = 'pt-starter-chip';
+              dBtn.setAttribute('data-pt-dir-entry', dRel);
+              dBtn.textContent = dLabel + '/';
+              dBtn.addEventListener('click', function () {
+                threadUiState.folderBrowsePath = dRel;
+                threadUiState.selectedFolder = dRel;
+                renderMountedThreadSlots(true);
+              });
+              dirsRow.appendChild(dBtn);
+            });
+          } else if (dirRec && dirRec.error) {
+            var eSpan = document.createElement('span');
+            eSpan.style.fontSize = '.75rem';
+            eSpan.textContent = dirRec.error;
+            dirsRow.appendChild(eSpan);
+          }
+          fBox.appendChild(dirsRow);
+        }
+        card.appendChild(fBox);
+      }
     } else {
       card.innerHTML =
         '<span class="pt-empty-title">Start a thread in ' +

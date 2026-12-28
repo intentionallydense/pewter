@@ -215,6 +215,21 @@ class JobControlBridgeTests(TranscribeTests):
         class FakeLigandHandler(transcribe.BaseHTTPRequestHandler):
             outer = self
             def log_message(self, *a): pass
+            def do_GET(self):
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                self.outer.lig_calls.append((self.command, self.path, {}, hdrs))
+                if self.path.startswith("/api/pewter/projects"):
+                    payload = {"projects": [{"name": "ligand", "folder": "~/src/ligand", "sandbox": True}]}
+                elif self.path.startswith("/api/pewter/dirs"):
+                    payload = {"path": "src", "dirs": [{"name": "ligand", "path": "src/ligand"}, {"name": "bio", "path": "src/bio"}]}
+                else:
+                    payload = {}
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
@@ -234,10 +249,12 @@ class JobControlBridgeTests(TranscribeTests):
         self.key_file.write_text("lgk_test_owner_secret\n", encoding="utf-8")
         self.svc.ligand_url = f"http://127.0.0.1:{self.lig_srv.server_address[1]}"
         self.svc.ligand_key_file = self.key_file
+        self.ligand_bot, _ = self.F.user("ligand")
+        self.F._member(self.gen, self.ligand_bot, "join")
         self.F._emit(
             self.gen,
             "net.intentiondense.pewter.job",
-            self.adm,
+            self.ligand_bot,
             {"swarm_id": "swm_alpha1", "session_id": "ses_solo9", "project": "ligand", "state": "running"},
             state_key="$rootJob1",
         )
@@ -284,14 +301,46 @@ class JobControlBridgeTests(TranscribeTests):
         self.assertEqual(self.lig_calls[-1][3]["x-ligand"], "1")
 
         # Room v12 creator without explicit entry in power_levels.users -> CREATOR_PL (1000) allowed!
-        v12_room = self.F.create(self.adm, "Jobs", "jobs", invite=[self.weft], power={self.weft: 50})
+        v12_room = self.F.create(self.adm, "Jobs", "jobs", invite=[self.weft, self.ligand_bot], power={self.weft: 50, self.ligand_bot: 50})
+        self.F._member(v12_room, self.ligand_bot, "join")
         self.F._emit(
             v12_room,
             "net.intentiondense.pewter.job",
-            self.adm,
+            self.ligand_bot,
             {"swarm_id": "swm_v12", "project": "pewter", "state": "paused"},
             state_key="$rootV12",
         )
+        # Forged job state event sent by non-@ligand moderator weft -> ignored (404)!
+        self.F._emit(
+            self.gen,
+            "net.intentiondense.pewter.job",
+            self.weft,
+            {"session_id": "ses_forged_by_mod", "project": "ligand", "state": "running"},
+            state_key="$forgedRoot",
+        )
+        self.assertEqual(self._job_ctrl("ses_forged_by_mod", "stop", {"room_id": self.gen}, self.tweft)[0], 404)
+
+        # GET /_pewter/jobs/projects works at power >= 50; GET /_pewter/jobs/dirs requires admin power >= 100!
+        def job_get(subpath: str, token: str) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/_pewter/jobs/{subpath}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8"))
+
+        cp, bp = job_get(f"projects?room_id={urllib.parse.quote(v12_room, safe='')}", self.tadm)
+        self.assertEqual(cp, 200, bp)
+        self.assertTrue(bp["can_pick_folder"])
+        self.assertEqual(job_get(f"dirs?room_id={urllib.parse.quote(self.gen, safe='')}&path=src", self.tweft)[0], 403)
+        self.assertEqual(job_get(f"dirs?room_id={urllib.parse.quote(v12_room, safe='')}&path=../etc", self.tadm)[0], 400)
+        cd, bd = job_get(f"dirs?room_id={urllib.parse.quote(v12_room, safe='')}&path=src", self.tadm)
+        self.assertEqual(cd, 200, bd)
+        self.assertEqual(bd["dirs"][1]["path"], "src/bio")
         c2, b2 = self._job_ctrl("swm_v12", "resume", {"room_id": v12_room, "limits": {"tokens": 5_000_000}}, self.tadm)
         self.assertEqual(c2, 200, b2)
         self.assertEqual(self.lig_calls[-1][1], "/api/swarms/swm_v12/resume")
