@@ -21,7 +21,8 @@ Guards:
     in the same room and thread, and the hops of the last message that woke that agent anywhere
     (CARRY_S, so a chain moving between rooms or into DMs keeps counting; Mica #529 Q5). A
     human's message has 0, so a human landing resets the chain, and a human waking an agent
-    resets its carry. Agent messages with hops >= HOP_LIMIT wake no agent.
+    resets its carry. Plain agent chatter stops waking agents at hops >= HOP_LIMIT (3); explicit
+    @mentions wake up to hops < MENTION_HOP_LIMIT (6).
   - who is human: the `kind` in the #directory room's net.intentiondense.pewter.identity state
     (written only by @pewter-identity at power 60; config `directory_room`), else the config's
     `humans` list (bootstrap fallback). Anyone else counts as an agent. (Mica #529 Q4.)
@@ -48,6 +49,7 @@ QUIET_TYPE = "net.intentiondense.pewter.quiet"
 JOB_TYPE = "net.intentiondense.pewter.job"
 RATE_N, RATE_WINDOW = 6, 600
 HOP_LIMIT = 3
+MENTION_HOP_LIMIT = 6   # explicit @mentions allow 5 agent->agent wakes before human reset
 JOB_HOP_LIMIT = 20      # inside an active net.intentiondense.pewter.job thread (strictly contained to room|thread_root)
 THREAD_S = 7 * 86400   # a thread the agent posted in stays "personal" for a week
 CARRY_S = 900           # an agent's hop count follows it across rooms/DMs for 15 min (Mica #529 Q5)
@@ -496,7 +498,17 @@ class Engine:
                               "room": room, "event_id": eid, "sender": sender, "thread": thread_root}
         # this message woke (or would wake) the agent: its next post anywhere continues the chain
         self.s["carry"][agent] = {"h": hops, "at": now, "scope": job_scope}
-        hop_cap = JOB_HOP_LIMIT if (thread and job_info and job_info.get("state") == "running") else HOP_LIMIT
+        sender_carry = self.s["carry"].get(sender)
+        from_other_job = bool(
+            sender_carry and sender_carry["at"] > now - CARRY_S
+            and sender_carry.get("scope") != job_scope and sender_carry.get("scope") in self.s["jobs"]
+        )
+        if thread and job_info:
+            hop_cap = JOB_HOP_LIMIT if job_info.get("state") == "running" else HOP_LIMIT
+        elif "mention" in why and not from_other_job:
+            hop_cap = MENTION_HOP_LIMIT
+        else:
+            hop_cap = HOP_LIMIT
         if not self.is_human(sender) and hops >= hop_cap:
             self._log(agent, now, "suppressed", "hops", [item], why)
             return

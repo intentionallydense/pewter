@@ -1,8 +1,9 @@
 """The wake rules engine, fed hand-made /sync responses with a fake clock."""
 import unittest
 
-from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, JOB_HOP_LIMIT, JOB_TYPE, QUIET_TYPE, RATE_N,
-                         ROOM_HOP_S, SETTINGS_TYPE, Engine, clean, ligand_spawn_allowed, parse_wake)
+from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, JOB_HOP_LIMIT, JOB_TYPE,
+                         MENTION_HOP_LIMIT, QUIET_TYPE, RATE_N, ROOM_HOP_S, SETTINGS_TYPE, Engine, clean,
+                         ligand_spawn_allowed, parse_wake)
 
 S = ":pewter.test"
 ADM, MICA, WEFT, BEE, LUNA = (f"@{n}{S}" for n in ("admin", "mica", "weft", "bee", "luna"))
@@ -296,20 +297,40 @@ class Guards(Sim):
         self.assertIn("held back", j["text"])
 
     def test_agent_chain_stops(self):
+        # 1. Plain un-mentioned agent chatter in a wake="all" room still stops at HOP_LIMIT = 3:
+        for u in (BEE, LUNA):
+            self.sync(u, {LAB: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "all"}}]}})
+        prev = self.post(LAB, ADM, "start open discussion", to=(BEE, LUNA))
+        self.due()
+        self.mark_read(BEE, LAB, prev)
+        self.mark_read(LUNA, LAB, prev)
+        pair, plain_woke = [BEE, LUNA], []
+        for i in range(5):
+            a, b = pair[i % 2], pair[(i + 1) % 2]
+            prev = self.post(LAB, a, f"plain reply {i}", to=(BEE, LUNA))
+            got = bool(self.jobs(b))
+            plain_woke.append(got)
+            if got:
+                self.mark_read(b, LAB, prev)
+        self.assertEqual(plain_woke, [True, True, False, False, False])
+        self.assertEqual(HOP_LIMIT, 3)
+
+        # 2. Explicit @mentions allow up to MENTION_HOP_LIMIT - 1 = 5 wakes, stopping at MENTION_HOP_LIMIT = 6:
+        self.now += CARRY_S + 60
         prev = self.post(GEN, ADM, "@bee start", mentions=[BEE])
         self.due()
-        pair, woke = [BEE, LUNA], []
-        for i in range(5):
+        woke = []
+        for i in range(7):
             a, b = pair[i % 2], pair[(i + 1) % 2]
             self.mark_read(a, GEN, prev)
             prev = self.post(GEN, a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
             woke.append(bool(self.jobs(b)))
-        self.assertEqual(woke, [True, True, False, False, False])
-        self.assertEqual(HOP_LIMIT, 3)
+        self.assertEqual(woke, [True, True, True, True, True, False, False])
+        self.assertEqual(MENTION_HOP_LIMIT, 6)
         self.assertIn("hops", {x["why"] for x in self.e.s["agents"][BEE]["log"]})
 
     def test_human_resets(self):
-        for i in range(3):
+        for i in range(MENTION_HOP_LIMIT):
             self.post(GEN, BEE if i % 2 == 0 else LUNA, "chat")
         self.post(GEN, BEE, "@luna more", mentions=[LUNA])
         self.assertEqual(self.due(), [])
@@ -319,7 +340,7 @@ class Guards(Sim):
 
     def test_hops_per_thread(self):
         root = self.post(GEN, ADM, "root")
-        for i in range(3):
+        for i in range(MENTION_HOP_LIMIT - 1):
             self.post(GEN, BEE if i % 2 == 0 else WEFT, "in thread", thread=root["event_id"])
         self.post(GEN, LUNA, "@bee top level", mentions=[BEE])          # top level: last was human
         self.assertEqual(len(self.due()), 1)
@@ -328,7 +349,7 @@ class Guards(Sim):
 
     def test_unknown_sender_counts_as_agent(self):
         s1, s2 = "@who1" + S, "@who2" + S
-        for i in range(3):
+        for i in range(MENTION_HOP_LIMIT - 1):
             self.post(GEN, s1 if i % 2 == 0 else s2, "hm")
         self.post(GEN, s2, "@bee hey", mentions=[BEE])
         self.assertEqual(self.due(), [])
@@ -340,14 +361,20 @@ class Guards(Sim):
         p2 = self.post(GEN, WEFT, "@bee part 2 of same turn", mentions=[BEE])
         self.assertEqual(len(self.jobs(BEE)), 1)
         self.mark_read(BEE, GEN, p2)
-        p3 = self.post(GEN, BEE, "@weft got both lines", mentions=[WEFT])
-        self.assertEqual(len(self.jobs(WEFT)), 1)       # hop 2 (< HOP_LIMIT=3) because Weft's 2 lines stayed hop 1
-        self.mark_read(WEFT, GEN, p3)
-        self.post(GEN, WEFT, "@bee ping-pong", mentions=[BEE])
-        self.assertEqual(self.jobs(BEE), [])            # hop 3 suppressed
+        cur = p2
+        pair = [BEE, WEFT]
+        # Weft's 2 consecutive lines counted as hop 1, so hops 2..5 (4 more @mention replies) all wake:
+        for step in range(MENTION_HOP_LIMIT - 2):
+            a, b = pair[step % 2], pair[(step + 1) % 2]
+            cur = self.post(GEN, a, f"@{b[1:].split(':')[0]} hop {step + 2}", mentions=[b])
+            self.assertEqual(len(self.jobs(b)), 1)
+            self.mark_read(b, GEN, cur)
+        # Hop 6 (= MENTION_HOP_LIMIT, next speaker BEE -> WEFT) is suppressed:
+        self.post(GEN, BEE, "@weft ping-pong", mentions=[WEFT])
+        self.assertEqual(self.jobs(WEFT), [])
 
     def test_room_hops_decay_after_idle(self):
-        for i in range(3):
+        for i in range(MENTION_HOP_LIMIT - 1):
             self.post(GEN, BEE if i % 2 == 0 else LUNA, "chat")
         self.post(GEN, WEFT, "@bee blocked now", mentions=[BEE])
         self.assertEqual(self.due(), [])
@@ -487,22 +514,27 @@ class CrossRoomHops(Sim):
         pair, woke = [BEE, LUNA], []
         for i in range(n):
             a, b = pair[i % 2], pair[(i + 1) % 2]
-            self.post(rooms[i % len(rooms)], a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
-            woke.append(bool(self.jobs(b)))
+            rm = rooms[i % len(rooms)]
+            ev = self.post(rm, a, f"@{b[1:].split(':')[0]} your turn", mentions=[b])
+            got = bool(self.jobs(b))
+            woke.append(got)
+            if got:
+                self.mark_read(b, rm, ev)
         return woke
 
     def test_ping_pong_across_rooms_stops(self):
         self.post(GEN, ADM, "@bee start", mentions=[BEE])
         self.due()
-        self.assertEqual(self.chain([GEN, LAB]), [True, True, False, False, False])
+        self.assertEqual(self.chain([GEN, LAB], n=7), [True, True, True, True, True, False, False])
 
     def test_carry_expires(self):
         self.post(GEN, ADM, "@bee start", mentions=[BEE])
         self.due()
-        self.assertEqual(self.chain([GEN, LAB], n=2), [True, True])           # bee carries 2 now
+        self.assertEqual(self.chain([GEN, LAB], n=5), [True, True, True, True, True])   # LAB at 4, bee carries 5
         self.now += CARRY_S + 60
         self.post(DM, BEE, "@admin a fresh thought", to=(BEE,))              # stale carry ignored: hops 1
-        self.post(LAB, BEE, "@luna new topic", mentions=[LUNA])                # LAB was at 2: 3, suppressed
+        self.post(LAB, WEFT, "one more in lab", to=(BEE, LUNA))              # LAB at 5 now
+        self.post(LAB, BEE, "@luna new topic", mentions=[LUNA])              # LAB 5 -> 6, suppressed
         self.assertEqual(self.due(), [])
         self.post(f"!fresh{S}", BEE, "@luna elsewhere", mentions=[LUNA], to=(LUNA,))
         self.assertEqual(len(self.jobs(LUNA)), 1)                             # carry gone: hops 1
@@ -510,7 +542,7 @@ class CrossRoomHops(Sim):
     def test_human_wake_resets_carry(self):
         self.post(GEN, ADM, "@bee start", mentions=[BEE])
         self.due()
-        self.chain([GEN, LAB], n=3)                                           # bee's last wake was hop 2, its post hop 3
+        self.chain([GEN, LAB], n=6)                                           # bee's last wake was hop 5, its post hop 6
         self.post(f"!other{S}", ADM, "@bee new job", mentions=[BEE], to=(BEE,))
         self.due()
         self.post(f"!other{S}", BEE, "@luna help?", mentions=[LUNA], to=(LUNA,))
@@ -659,6 +691,10 @@ class LigandAndJobThreads(Sim):
             woken = self.jobs(target)
             self.assertEqual(len(woken), 1, f"expected wake at job hop {step + 1}")
             self.mark_read(target, GEN, woken[0]["events"][-1]["event_id"])
+            if step == 2:
+                # Even at job hop 3 (< MENTION_HOP_LIMIT=6), escaping outside the job thread via @mention is blocked!
+                self.post(LAB, target, "@bee mid-hop escape attempt", mentions=[BEE], to=(BEE,))
+                self.assertEqual(self.jobs(BEE), [])
 
         # Strict containment: FERN is now at hop >= 8 inside the job thread; trying to ping BEE
         # outside that thread (in LAB or main timeline of GEN) MUST be suppressed by HOP_LIMIT = 3!
