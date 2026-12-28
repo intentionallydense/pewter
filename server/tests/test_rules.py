@@ -620,11 +620,17 @@ class LigandAndJobThreads(Sim):
         self.assertEqual(j["ligand"], [{"projects": ["ligand"], "allowed": True, "room": GEN,
                                         "event_id": root["event_id"], "sender": ADM, "thread": root["event_id"]}])
 
-        # Plain MXID mention `@ligand:pewter.test` must NOT treat the homeserver domain as a project slug.
-        plain = self.post(GEN, ADM, f"hey {self.LIG} check inbox", mentions=[self.LIG], to=(self.LIG,))
+        # Plain MXID mention `@ligand:pewter.test` (including sentence-final `.`) must NOT treat the homeserver domain as a project slug.
+        plain = self.post(GEN, ADM, f"hey {self.LIG}. check inbox", mentions=[self.LIG], to=(self.LIG,))
         [j_plain] = self.jobs(self.LIG)
         self.assertNotIn("ligand", j_plain)
         self.mark_read(self.LIG, GEN, plain)
+
+        # Sentence-final `@ligand:ligand.` strips the trailing full stop cleanly.
+        dotted = self.post(GEN, ADM, "please ask @ligand:ligand.", mentions=[], to=(self.LIG,))
+        [j_dot] = self.jobs(self.LIG)
+        self.assertEqual(j_dot["ligand"][0]["projects"], ["ligand"])
+        self.mark_read(self.LIG, GEN, dotted)
 
         # Follow-up human reply in that thread (without repeating `@ligand:ligand`) wakes @ligand
         # even if m.fully_read advances or an earlier thread wasn't read yet!

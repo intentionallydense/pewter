@@ -369,9 +369,9 @@ class Engine:
 
     def _ligand_spawns(self, agent: str, body: str) -> list[str]:
         """Extract `@ligand:<project>` targets, excluding `@ligand:<homeserver>` plain MXID mentions."""
-        hs = agent.split(":", 1)[1] if ":" in agent else ""
-        raw = list(dict.fromkeys(LIGAND.findall(body or "")))
-        return [p for p in raw if p != hs]
+        hs = (agent.split(":", 1)[1] if ":" in agent else "").rstrip(".")
+        raw = list(dict.fromkeys(m.rstrip(".") for m in LIGAND.findall(body or "")))
+        return [p for p in raw if p and p != hs]
 
     def _is_ligand_agent(self, agent: str) -> bool:
         acfg = self.cfg["agents"].get(agent) or {}

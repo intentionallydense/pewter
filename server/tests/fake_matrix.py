@@ -279,6 +279,10 @@ class Handler(BaseHTTPRequestHandler):
                 ts = int(qs["ts"]) if is_as and "ts" in qs else None
                 F.txns[key] = F._emit(rid, etype, me, body, ts=ts)["event_id"]
             return self.reply(200, {"event_id": F.txns[key]})
+        if (m := route(r"/rooms/([^/]+)/state")) and method == "GET":
+            if not room_ok(m.group(1)):
+                return
+            return self.reply(200, list(F.rooms[m.group(1)]["state"].values()))
         if m := route(r"/rooms/([^/]+)/state/([^/]+)/?(.*)"):
             rid, etype, sk = m.groups()
             if not room_ok(rid):

@@ -205,5 +205,108 @@ class DictateTests(TranscribeTests):
         self.assertEqual([it["seq"] for it in ev["items"]], [3, 4, 5])
 
 
+class JobControlBridgeTests(TranscribeTests):
+    """POST /_pewter/jobs/<swm_*|ses_*>/<pause|resume|stop> authenticated Matrix -> ligand bridge."""
+
+    def setUp(self):
+        super().setUp()
+        self.lig_calls: list[tuple[str, str, dict, dict]] = []
+
+        class FakeLigandHandler(transcribe.BaseHTTPRequestHandler):
+            outer = self
+            def log_message(self, *a): pass
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                self.outer.lig_calls.append((self.command, self.path, body, hdrs))
+                raw = json.dumps({"swarm": {"state": "ok"}, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.lig_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLigandHandler)
+        self.lig_srv.daemon_threads = True
+        threading.Thread(target=self.lig_srv.serve_forever, daemon=True).start()
+        self.key_file = Path(self.tmp.name) / "ligand-ctrl-key"
+        self.key_file.write_text("lgk_test_owner_secret\n", encoding="utf-8")
+        self.svc.ligand_url = f"http://127.0.0.1:{self.lig_srv.server_address[1]}"
+        self.svc.ligand_key_file = self.key_file
+        self.F._emit(
+            self.gen,
+            "net.intentiondense.pewter.job",
+            self.adm,
+            {"swarm_id": "swm_alpha1", "session_id": "ses_solo9", "project": "ligand", "state": "running"},
+            state_key="$rootJob1",
+        )
+
+    def tearDown(self):
+        self.lig_srv.shutdown()
+        self.lig_srv.server_close()
+        super().tearDown()
+
+    def _job_ctrl(self, target_id: str, action: str, payload: dict, token: str | None) -> tuple[int, dict]:
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/_pewter/jobs/{target_id}/{action}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def test_requires_moderator_power_and_bound_job_state(self):
+        # Unauthenticated -> 401
+        self.assertEqual(self._job_ctrl("swm_alpha1", "pause", {"room_id": self.gen}, None)[0], 401)
+        # Regular room member bee (power 0) -> 403, zero calls to ligand
+        code_bee, err_bee = self._job_ctrl("swm_alpha1", "pause", {"room_id": self.gen}, self.tbee)
+        self.assertEqual(code_bee, 403, err_bee)
+        self.assertEqual(self.lig_calls, [])
+        # Unbound swarm id not in room state -> 404
+        code_unb, _ = self._job_ctrl("swm_other2", "pause", {"room_id": self.gen}, self.tweft)
+        self.assertEqual(code_unb, 404)
+        self.assertEqual(self.lig_calls, [])
+
+    def test_moderator_and_v12_creator_forward_pause_resume_stop_and_session_interrupt(self):
+        # Moderator weft (PL 50) pauses swarm -> POST /api/swarms/swm_alpha1/pause
+        c1, b1 = self._job_ctrl("swm_alpha1", "pause", {"room_id": self.gen}, self.tweft)
+        self.assertEqual(c1, 200, b1)
+        self.assertEqual(self.lig_calls[-1][1], "/api/swarms/swm_alpha1/pause")
+        self.assertEqual(self.lig_calls[-1][3]["authorization"], "Bearer lgk_test_owner_secret")
+        self.assertEqual(self.lig_calls[-1][3]["x-ligand"], "1")
+
+        # Room v12 creator without explicit entry in power_levels.users -> CREATOR_PL (1000) allowed!
+        v12_room = self.F.create(self.adm, "Jobs", "jobs", invite=[self.weft], power={self.weft: 50})
+        self.F._emit(
+            v12_room,
+            "net.intentiondense.pewter.job",
+            self.adm,
+            {"swarm_id": "swm_v12", "project": "pewter", "state": "paused"},
+            state_key="$rootV12",
+        )
+        c2, b2 = self._job_ctrl("swm_v12", "resume", {"room_id": v12_room, "limits": {"tokens": 5_000_000}}, self.tadm)
+        self.assertEqual(c2, 200, b2)
+        self.assertEqual(self.lig_calls[-1][1], "/api/swarms/swm_v12/resume")
+        self.assertEqual(self.lig_calls[-1][2], {"limits": {"tokens": 5_000_000}})
+
+        # Swarm stop maps to ligand /end; solo session stop maps to /interrupt
+        c3, _ = self._job_ctrl("swm_alpha1", "stop", {"room_id": self.gen}, self.tadm)
+        self.assertEqual(c3, 200)
+        self.assertEqual(self.lig_calls[-1][1], "/api/swarms/swm_alpha1/end")
+
+        c4, _ = self._job_ctrl("ses_solo9", "stop", {"room_id": self.gen}, self.tweft)
+        self.assertEqual(c4, 200)
+        self.assertEqual(self.lig_calls[-1][1], "/api/sessions/ses_solo9/interrupt")
+        self.assertEqual(self._job_ctrl("ses_solo9", "pause", {"room_id": self.gen}, self.tweft)[0], 400)
+
+
 if __name__ == "__main__":
     unittest.main()

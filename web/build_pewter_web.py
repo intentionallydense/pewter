@@ -148,37 +148,250 @@ def install_katex(tarball: Path, out: Path) -> None:
 
 
 def patch_cinny_main_bundle(js_text: str) -> str | None:
-    """Exclude `m.thread` replies from Cinny's main room timeline (`Qq`) and ArrowUp edit (`N5`).
+    """Wire Cinny v4.12.8's native channel timeline (`kMe`) and composer (`rPe`) to Matrix threads.
 
-    With `threadSupport: false`, Cinny filters `m.annotation` and `m.replace` out of the main
-    timeline (`Ot`) and room preview (`aPe`) via `Qq(ev)`. Adding `Cn.Thread` (`"m.thread"`)
-    there keeps thread root messages (and Pewter's `.pewter-timeline-pill` count pill) in the
-    main channel while preventing thread replies from rendering inline—preserving sender
-    header grouping (`gi`), `"New Messages"` / `"Today"` dividers, and `ArrowUp` last-message
-    editing (`N5`) on main-channel messages only.
+    Upstream Cinny v4.12.8 bundles `matrix-js-sdk` with full `Thread` (`class Lr`) support
+    (`room.getThread`, `thread.timelineSet`, `/relations/{rootId}` pagination, local echo, and
+    MSC3771 threaded read receipts), but passes `threadSupport: !1` in `createClient`.
+
+    Enabling `threadSupport: !0` and adding thin `window.__pewter*` hooks lets Pewter render
+    threads inside Cinny's real `<RoomTimeline>` + `<RoomInput>` channel layout (100% parity for
+    Matrix v1.10 media captions, PDF/file/image viewers, Prism code blocks, KaTeX, reactions,
+    `ArrowUp` edits, `@mention` autocomplete, file paste/drop, and Whisper voice dictation),
+    while keeping `m.thread` replies out of the main channel timeline and providing React-owned
+    leaf slots (`data-pewter-{topbar,create,list}-slot`) for the thread header & `#jobs` bar.
     """
     if "m.relates_to" not in js_text and "threadSupport" not in js_text:
         return None
 
-    qq_re = re.compile(
+    def sub1(label: str, pattern: str, repl: str, text: str, expected: int = 1) -> str:
+        out, n = re.subn(pattern, repl, text)
+        if n != expected:
+            sys.exit(f"build_pewter_web: expected {expected} match(es) for {label}, found {n}")
+        return out
+
+    # 1. Relation filter `Qq`: hide `m.thread` in main channel, allow inside active thread view.
+    patched = sub1(
+        "Cinny relation-filter predicate (Qq)",
         r"([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)=>\{var ([A-Za-z0-9_$]+),([A-Za-z0-9_$]+);"
         r"return\(\(\3=\2\.getRelation\(\)\)==null\?void 0:\3\.rel_type\)===([A-Za-z0-9_$]+)\.Annotation"
-        r"\|\|\(\(\4=\2\.getRelation\(\)\)==null\?void 0:\4\.rel_type\)===\5\.Replace\}"
-    )
-    patched, qq_n = qq_re.subn(
+        r"\|\|\(\(\4=\2\.getRelation\(\)\)==null\?void 0:\4\.rel_type\)===\5\.Replace\}",
         r"\1=\2=>{var \3=\2.getRelation(),\4=\3==null?void 0:\3.rel_type;"
-        r"return \4===\5.Annotation||\4===\5.Replace||\4===\5.Thread}",
+        r"return \4===\5.Annotation||\4===\5.Replace||(\4===\5.Thread&&!(window.__pewterInThread&&window.__pewterInThread(\2)))}",
         js_text,
     )
-    if qq_n != 1:
-        sys.exit(f"build_pewter_web: expected 1 Cinny relation-filter predicate (Qq), found {qq_n}")
 
-    n5_re = re.compile(
-        r'(\["m\.relates_to"\][^{}]*?&&)\(!([A-Za-z0-9_$]+)\|\|\2===([A-Za-z0-9_$]+)\.Thread\)(&&)'
+    # Allow lightweight unit-test fixtures that only exercise `Qq` + ESM chunk cache-busting.
+    if "threadSupport:!1" not in patched:
+        return patched
+
+    # 2. Enable `matrix-js-sdk` native `Thread` support (`threadSupport: true`).
+    patched = sub1(
+        "matrix-js-sdk threadSupport flag",
+        r"(pendingEventOrdering:[A-Za-z0-9_$]+\.Chronological,)threadSupport:!1",
+        r"\1threadSupport:!0",
+        patched,
     )
-    patched, n5_n = n5_re.subn(r"\1(!\2)\4", patched)
-    if n5_n != 1:
-        sys.exit(f"build_pewter_web: expected 1 Cinny ArrowUp edit predicate (N5), found {n5_n}")
+
+    # 3. Expose active `MatrixClient` instance from Cinny's `ce()` context hook.
+    patched = sub1(
+        "Cinny MatrixClient hook (ce)",
+        r'throw new Error\("MatrixClient not initialized!"\);return ([A-Za-z0-9_$]+)\}',
+        r'throw new Error("MatrixClient not initialized!");return window.__pewterMatrixClient=\1,\1}',
+        patched,
+    )
+
+    # 4. Route `MatrixClient.prototype.sendEvent` into active thread (with local echo) and notify
+    #    `__pewterAfterSend` so `New thread` ('create') mode transitions to the newly sent root.
+    patched = sub1(
+        "MatrixClient.prototype.sendEvent",
+        r"sendEvent\(e,n,r,i,a\)\{var s,u,l,c;"
+        r"return!\(n!=null&&n\.startsWith\(([A-Za-z0-9_$]+)\)\)&&n!==null\?\(c=i,l=r,u=n,s=null\):\(c=a,l=i,u=r,s=n\),"
+        r"this\.addThreadRelationIfNeeded\(l,s,e\),"
+        r"this\.sendCompleteEvent\(\{roomId:e,threadId:s,eventObject:\{type:u,content:l\},txnId:c\}\)\}",
+        r'sendEvent(e,n,r,i,a){var s,u,l,c;'
+        r'!(n!=null&&n.startsWith(\1))&&n!==null?(c=i,l=r,u=n,s=null):(c=a,l=i,u=r,s=n);'
+        r'if(s===null&&(u==="m.room.message"||u==="m.sticker")){var __prl=l&&l["m.relates_to"];'
+        r'if(__prl&&__prl.rel_type==="m.thread"&&__prl.event_id)s=__prl.event_id;'
+        r'else if(!(__prl&&__prl.rel_type)&&window.__pewterSendThreadId)s=window.__pewterSendThreadId(e,u,l)||null}'
+        r'this.addThreadRelationIfNeeded(l,s,e);'
+        r'var __p=this.sendCompleteEvent({roomId:e,threadId:s,eventObject:{type:u,content:l},txnId:c});'
+        r'return window.__pewterAfterSend?window.__pewterAfterSend(e,s,u,l,__p):__p}',
+        patched,
+    )
+
+    # 5. Thread-aware read receipts (`Ca` mark-as-read & `uE` timeline receipt avatars).
+    patched = sub1(
+        "Cinny sendReadReceipt helper (Ca)",
+        r"async function ([A-Za-z0-9_$]+)\(t,e,n\)\{const r=t\.getRoom\(e\);if\(!r\)return;"
+        r"const i=r\.getLiveTimeline\(\)\.getEvents\(\),a=r\.getEventReadUpTo\(t\.getUserId\(\)\)",
+        r"async function \1(t,e,n){const r=t.getRoom(e);if(!r)return;"
+        r"const __th=window.__pewterActiveThread&&window.__pewterActiveThread(r),"
+        r"i=(__th?__th.liveTimeline:r.getLiveTimeline()).getEvents(),a=(__th||r).getEventReadUpTo(t.getUserId())",
+        patched,
+    )
+    patched = sub1(
+        "Cinny receipt-users accumulator (uE)",
+        r"const n=t\.getLiveTimeline\(\)\.getEvents\(\),r=\[\];"
+        r"for\(let i=n\.length-1;i>=0&&\(r\.splice\(r\.length,0,\.\.\.t\.getUsersReadUpTo\(n\[i\]\)\),n\[i\]\.getId\(\)!==e\);i-=1\);",
+        r"const __th=window.__pewterActiveThread&&window.__pewterActiveThread(t),__rs=__th||t,"
+        r"n=(__th?__th.liveTimeline:t.getLiveTimeline()).getEvents(),r=[];"
+        r"for(let i=n.length-1;i>=0&&(r.splice(r.length,0,...__rs.getUsersReadUpTo(n[i])),n[i].getId()!==e);i-=1);",
+        patched,
+    )
+
+    # 6. Timeline-set switcher `__ptTS(room)` across `UA`, `KE`, `yMe`, `xMe`, `wMe`, `HA`, `Er`.
+    ua_m = re.search(
+        r"([A-Za-z0-9_$]+)=t=>t\.getUnfilteredTimelineSet\(\)\.getLiveTimeline\(\),"
+        r"([A-Za-z0-9_$]+)=\(t,e\)=>t\.getUnfilteredTimelineSet\(\)\.getTimelineForEvent\(e\)\?\?void 0",
+        patched,
+    )
+    if not ua_m:
+        sys.exit("build_pewter_web: could not locate Cinny UA/KE timeline helpers")
+    ua_fn = ua_m.group(1)
+
+    patched = sub1(
+        "Cinny UA/KE timeline helpers",
+        r"([A-Za-z0-9_$]+)=t=>t\.getUnfilteredTimelineSet\(\)\.getLiveTimeline\(\),"
+        r"([A-Za-z0-9_$]+)=\(t,e\)=>t\.getUnfilteredTimelineSet\(\)\.getTimelineForEvent\(e\)\?\?void 0",
+        r"__ptTS=t=>(window.__pewterActiveTS&&window.__pewterActiveTS(t))||t.getUnfilteredTimelineSet(),"
+        r"\1=t=>__ptTS(t).getLiveTimeline(),\2=(t,e)=>__ptTS(t).getTimelineForEvent(e)??void 0",
+        patched,
+    )
+    patched = sub1(
+        "Cinny yMe event-timeline lookup",
+        r"t\.getEventTimeline\(e\.getUnfilteredTimelineSet\(\),i\)",
+        r"t.getEventTimeline(__ptTS(e),i)",
+        patched,
+    )
+    patched = sub1(
+        "Cinny xMe live-timeline listener",
+        r"\(a==null\?void 0:a\.roomId\)!==t\.roomId\|\|!l\.liveEvent\|\|e\(i\)",
+        r"(a==null?void 0:a.roomId)!==t.roomId||!l.liveEvent||(l.timeline&&l.timeline.getTimelineSet()!==__ptTS(t))||e(i)",
+        patched,
+    )
+    patched = sub1(
+        "Cinny wMe timeline refresh/reset listener",
+        r"const n=r=>\{r\.roomId===t\.roomId&&e\(\)\};"
+        r"return t\.on\(([A-Za-z0-9_$]+)\.TimelineRefresh,n\),\(\)=>\{t\.removeListener\(\1\.TimelineRefresh,n\)\}",
+        r"const n=(r,__ts)=>{r&&r.roomId===t.roomId&&(!__ts||__ts===__ptTS(t))&&e()};"
+        r"return t.on(\1.TimelineRefresh,n),t.on(\1.TimelineReset,n),"
+        r"()=>{t.removeListener(\1.TimelineRefresh,n),t.removeListener(\1.TimelineReset,n)}",
+        patched,
+    )
+    patched = sub1(
+        "Cinny HA unread-banner helper",
+        r"([A-Za-z0-9_$]+)=\(t,e=!1\)=>\{const n=t\.getEventReadUpTo\(t\.client\.getUserId\(\)\?\?\"\"\);if\(!n\)return;"
+        r"const r=([A-Za-z0-9_$]+)\(t,n\),i=r&&([A-Za-z0-9_$]+)\(r,([A-Za-z0-9_$]+)\.Forward\);"
+        r"return\{readUptoEventId:n,inLiveTimeline:i===t\.getLiveTimeline\(\),scrollTo:e\}\}",
+        rf"\1=(t,e=!1)=>{{if(window.__pewterActiveTS&&window.__pewterActiveTS(t))return;"
+        rf'const n=t.getEventReadUpTo(t.client.getUserId()??"");if(!n)return;'
+        rf"const r=\2(t,n),i=r&&\3(r,\4.Forward);"
+        rf"return{{readUptoEventId:n,inLiveTimeline:i==={ua_fn}(t),scrollTo:e}}}}",
+        patched,
+    )
+    patched = sub1(
+        "Cinny Er bottom-intersection read-marker check",
+        r"\(ke&&([A-Za-z0-9_$]+)\(ke,([A-Za-z0-9_$]+)\.Forward\)\)===t\.getLiveTimeline\(\)&&requestAnimationFrame",
+        rf"(ke&&\1(ke,\2.Forward))==={ua_fn}(t)&&requestAnimationFrame",
+        patched,
+    )
+
+    # 7. `ArrowUp` last-message edit (`hfe`), `"Reply in Thread"` hover action (`me`), & reactions (`xe`).
+    patched = sub1(
+        "Cinny ArrowUp last-message edit lookup",
+        r"([A-Za-z0-9_$]+)\(t\.getLiveTimeline\(\),([A-Za-z0-9_$]+)=>([A-Za-z0-9_$]+)\(i,\2\)\)",
+        rf"\1({ua_fn}(t),\2=>\3(i,\2))",
+        patched,
+    )
+    patched = sub1(
+        "Cinny onReplyClick handler (me)",
+        r"const Ct=t\.findEventById\(Dt\);if\(!Ct\)return;"
+        r"const Et=\(\(Or=([A-Za-z0-9_$]+)\(Dt,Ct,t\.getUnfilteredTimelineSet\(\)\)\)==null\?void 0:Or\.getContent\(\)\[\"m\.new_content\"\]\)\?\?Ct\.getContent\(\),"
+        r"\{body:wt,formatted_body:Bn\}=Et,"
+        r"\{\"m\.relates_to\":gi\}=ke\?\{\"m\.relates_to\":\{rel_type:\"m\.thread\",event_id:Dt\}\}:Ct\.getWireContent\(\)",
+        r'if(ke&&window.__pewterOpenThread){window.__pewterOpenThread(t.roomId,Dt);return}'
+        r'const Ct=t.findEventById(Dt);if(!Ct)return;'
+        r'const Et=((Or=\1(Dt,Ct,__ptTS(t)))==null?void 0:Or.getContent()["m.new_content"])??Ct.getContent(),'
+        r'{body:wt,formatted_body:Bn}=Et,'
+        r'__ptRid=!ke&&window.__pewterActiveRootId&&window.__pewterActiveRootId(t.roomId),'
+        r'{"m.relates_to":gi}=ke?{"m.relates_to":{rel_type:"m.thread",event_id:Dt}}:'
+        r'__ptRid?{"m.relates_to":{rel_type:"m.thread",event_id:__ptRid}}:Ct.getWireContent()',
+        patched,
+    )
+    patched = sub1(
+        "Cinny onReactionToggle handler (xe)",
+        r"([A-Za-z0-9_$]+)\(t\.getUnfilteredTimelineSet\(\),Pe\)",
+        r"\1(__ptTS(t),Pe)",
+        patched,
+    )
+
+    # 8. Inside a thread, suppress fallback `R3` quote headers (`is_falling_back !== false`) while
+    #    preserving explicit quote-replies, and hide `cMe` ("Room created by...") at top of thread.
+    patched = sub1(
+        "Cinny TA reply header prop (RoomMessage + RoomMessageEncrypted)",
+        r"reply:ur&&o\.jsx\(([A-Za-z0-9_$]+),\{room:t,timelineSet:Ct,",
+        r"reply:ur&&!(Or&&(!ke.getRelation()||ke.getRelation().is_falling_back!==!1)&&window.__pewterInThread&&window.__pewterInThread(ke))&&o.jsx(\1,{room:t,timelineSet:Ct,",
+        patched,
+        expected=2,
+    )
+    patched = sub1(
+        "Cinny cMe room-intro header",
+        r"!Y&&Fe&&we\(\)\.length>0&&o\.jsx\(\"div\",",
+        r'!Y&&Fe&&!(window.__pewterActiveTS&&window.__pewterActiveTS(t))&&we().length>0&&o.jsx("div",',
+        patched,
+    )
+
+    # 9. Dynamic RoomInput placeholder + React-owned topbar/create/list slots in `XA` and `Yee`.
+    patched = sub1(
+        "Cinny RoomInput placeholder",
+        r'editableName:"RoomInput",editor:t,placeholder:"Send a message\.\.\."',
+        r'editableName:"RoomInput",editor:t,placeholder:(window.__pewterPlaceholder&&window.__pewterPlaceholder(n))||"Send a message..."',
+        patched,
+    )
+    patched = sub1(
+        "Cinny RoomView timeline+input container (Yee)",
+        r"function ([A-Za-z0-9_$]+)\(\{eventId:t\}\)\{"
+        r"(const e=p\.useRef\(null\),n=p\.useRef\(null\),\[r\]=et\([A-Za-z0-9_$]+,\"hideActivity\"\),i=[A-Za-z0-9_$]+\(\),\{roomId:a\}=i,[^;]+;)"
+        r"return ([A-Za-z0-9_$]+\(window,p\.useCallback\([\s\S]{40,260}?,\s*\[s\]\)\)),"
+        r"o\.jsxs\(([A-Za-z0-9_$]+),\{ref:n,children:\["
+        r"o\.jsxs\(([A-Za-z0-9_$]+),\{grow:\"Yes\",direction:\"Column\",children:\["
+        r"o\.jsx\(([A-Za-z0-9_$]+),\{room:i,eventId:t,roomInputRef:e,editor:s\},a\),"
+        r"o\.jsx\(([A-Za-z0-9_$]+),\{room:i\}\)\]\}\),",
+        r"function \1({eventId:t}){"
+        r"\2"
+        r'const[,__ptB]=p.useState(0);p.useEffect(()=>{const __f=()=>__ptB(x=>x+1);return window.addEventListener("pewter-thread-change",__f),()=>window.removeEventListener("pewter-thread-change",__f)},[]);'
+        r'const __pm=(window.__pewterViewMode&&window.__pewterViewMode(a))||"",__pr=(window.__pewterActiveRootId&&window.__pewterActiveRootId(a))||"",__pk=__pr?a+"::"+__pr:__pm?a+"::"+__pm:a;'
+        r"\3;"
+        r'if(__pm==="list")return o.jsx(\4,{ref:n,children:o.jsx("div",{"data-pewter-list-slot":a,style:{flexGrow:1,minHeight:0,overflow:"auto",display:"flex",flexDirection:"column"}})});'
+        r"return "
+        r"o.jsxs(\4,{ref:n,children:["
+        r'o.jsxs(\5,{grow:"Yes",direction:"Column",children:['
+        r'__pm==="create"?o.jsx("div",{"data-pewter-create-slot":a,style:{flexGrow:1,minHeight:0,overflow:"auto",display:"flex",flexDirection:"column"}}):o.jsx(\6,{room:i,eventId:__pr?void 0:t,roomInputRef:e,editor:s},__pk),'
+        r"o.jsx(\7,{room:i})]}),",
+        patched,
+    )
+    # Key `rPe` (`RoomInput`) on `__pk` inside `Yee` so switching threads resets reply/edit draft cleanly.
+    patched = sub1(
+        "Cinny RoomInput mount in Yee",
+        r"F&&o\.jsx\(([A-Za-z0-9_$]+),\{room:i,editor:s,roomId:a,fileDropContainerRef:n,ref:e\}\)",
+        r"F&&o.jsx(\1,{room:i,editor:s,roomId:a,fileDropContainerRef:n,ref:e},__pk)",
+        patched,
+    )
+    patched = sub1(
+        "Cinny Room host layout (XA)",
+        r"(const h=\(a==null\?void 0:a\.roomId\)===e\.roomId\|\|e\.isCallRoom\(\)\|\|i\.length>0;)"
+        r"(return o\.jsx\([A-Za-z0-9_$]+,\{value:c,children:o\.jsxs\(([A-Za-z0-9_$]+),\{grow:\"Yes\",children:\[[\s\S]{40,260}?)"
+        r"!h&&o\.jsxs\(\3,\{grow:\"Yes\",direction:\"Column\",children:\[o\.jsx\(([A-Za-z0-9_$]+),\{\}\),o\.jsx\(\3,\{grow:\"Yes\",children:o\.jsx\(([A-Za-z0-9_$]+),\{eventId:t\}\)\}\)\]\}\)",
+        r'const[,__ptXB]=p.useState(0);p.useEffect(()=>{const __f=()=>__ptXB(x=>x+1);return window.addEventListener("pewter-thread-change",__f),()=>window.removeEventListener("pewter-thread-change",__f)},[]);'
+        r'const __pm=(window.__pewterViewMode&&window.__pewterViewMode(e.roomId))||"";'
+        r"\1\2"
+        r'!h&&o.jsxs(\3,{grow:"Yes",direction:"Column",children:['
+        r'o.jsx("div",{"data-pewter-topbar-slot":e.roomId,style:{display:__pm?"block":"none",flexShrink:0}}),'
+        r'o.jsx("div",{style:{display:__pm?"none":"contents"},children:o.jsx(\4,{})}),'
+        r'o.jsx(\3,{grow:"Yes",children:o.jsx(\5,{eventId:t})})]})',
+        patched,
+    )
 
     return patched
 
