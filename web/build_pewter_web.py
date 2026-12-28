@@ -185,11 +185,25 @@ def patch_cinny_main_bundle(js_text: str) -> str | None:
     if "threadSupport:!1" not in patched:
         return patched
 
-    # 2. Enable `matrix-js-sdk` native `Thread` support (`threadSupport: true`).
+    # 2. Enable `matrix-js-sdk` native `Thread` support (`threadSupport: true`) across `SyncApi`
+    #    defaults (`BU`), `MatrixClient.prototype.supportsThreads()`, and Cinny's `startClient`.
     patched = sub1(
         "matrix-js-sdk threadSupport flag",
         r"(pendingEventOrdering:[A-Za-z0-9_$]+\.Chronological,)threadSupport:!1",
         r"\1threadSupport:!0",
+        patched,
+    )
+    patched = sub1(
+        "MatrixClient.prototype.supportsThreads",
+        r"supportsThreads\(\)\{var ([A-Za-z0-9_$]+);"
+        r"return\(\(\1=this\.clientOpts\)===null\|\|\1===void 0\?void 0:\1\.threadSupport\)\|\|!1\}",
+        r"supportsThreads(){return!0}",
+        patched,
+    )
+    patched = sub1(
+        "Cinny startClient threadSupport option (X3e)",
+        r"startClient\(\{lazyLoadMembers:!0\}\)",
+        r"startClient({lazyLoadMembers:!0,threadSupport:!0})",
         patched,
     )
 
@@ -267,7 +281,7 @@ def patch_cinny_main_bundle(js_text: str) -> str | None:
     patched = sub1(
         "Cinny xMe live-timeline listener",
         r"\(a==null\?void 0:a\.roomId\)!==t\.roomId\|\|!l\.liveEvent\|\|e\(i\)",
-        r"(a==null?void 0:a.roomId)!==t.roomId||!l.liveEvent||(l.timeline&&l.timeline.getTimelineSet()!==__ptTS(t))||e(i)",
+        r'(a==null?void 0:a.roomId)!==t.roomId||(!l.liveEvent&&!(s===!1&&!u&&l.timeline&&l.timeline.getTimelineSet()===__ptTS(t)&&(i.isRelation("m.annotation")||i.isRelation("m.replace"))))||(l.timeline&&l.timeline.getTimelineSet()!==__ptTS(t))||e(i)',
         patched,
     )
     patched = sub1(
@@ -277,6 +291,15 @@ def patch_cinny_main_bundle(js_text: str) -> str | None:
         r"const n=(r,__ts)=>{r&&r.roomId===t.roomId&&(!__ts||__ts===__ptTS(t))&&e()};"
         r"return t.on(\1.TimelineRefresh,n),t.on(\1.TimelineReset,n),"
         r"()=>{t.removeListener(\1.TimelineRefresh,n),t.removeListener(\1.TimelineReset,n)}",
+        patched,
+    )
+    patched = sub1(
+        "Cinny kMe thread TimelineReset & initial fetch sync",
+        r"([A-Za-z0-9_$]+)\(t,([A-Za-z0-9_$]+)\.useCallback\(\(\)=>\{([A-Za-z0-9_$]+)&&([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\(t\)\)\},\[t,\3\]\)\)",
+        r"\1(t,\2.useCallback(()=>{(\3||!!(window.__pewterActiveTS&&window.__pewterActiveTS(t)))&&\4(\5(t))},[t,\3])),"
+        r"\2.useEffect(()=>{if(window.__pewterActiveTS&&window.__pewterActiveTS(t))\4(__ps=>{"
+        r"const __ns=\5(t);"
+        r"return(__ps.linkedTimelines.length>0&&__ps.linkedTimelines[__ps.linkedTimelines.length-1]!==__ns.linkedTimelines[__ns.linkedTimelines.length-1])||(__ps.range.end===0&&__ns.range.end>0)?__ns:__ps})},[t,\3])",
         patched,
     )
     patched = sub1(

@@ -2809,10 +2809,28 @@
       th.on('Thread.update', onThUpdate);
       th.on('Thread.newReply', onThUpdate);
     }
-    if (th && !th.initialEventsFetched && !th.initalEventFetchProm && typeof th.updateThreadMetadata === 'function') {
-      try {
-        th.updateThreadMetadata();
-      } catch (_e2) {}
+    if (th && typeof th.updateThreadMetadata === 'function') {
+      if (th.initalEventFetchProm && typeof th.initalEventFetchProm.catch === 'function' && !th.__pewterPromGuarded) {
+        th.__pewterPromGuarded = true;
+        th.initalEventFetchProm.catch(function () {
+          th.initalEventFetchProm = undefined;
+          th.__pewterPromGuarded = false;
+        });
+      }
+      if (
+        th.initialEventsFetched &&
+        !th.initalEventFetchProm &&
+        Array.isArray(th.events) &&
+        th.events.length === 0
+      ) {
+        th.initialEventsFetched = false;
+        if (!th.replayEvents) th.replayEvents = [];
+      }
+      if (!th.initialEventsFetched && !th.initalEventFetchProm) {
+        try {
+          th.updateThreadMetadata();
+        } catch (_e2) {}
+      }
     }
     return th;
   }
@@ -2935,6 +2953,23 @@
       isJobsRoom(roomId)
     ) {
       content[JOB_FOLDER_KEY] = threadUiState.selectedFolder;
+      if (
+        threadUiState.open &&
+        threadUiState.mode === 'create' &&
+        threadUiState.roomId === roomId &&
+        typeof content.body === 'string' &&
+        !/@ligand:[A-Za-z0-9_-]+/.test(content.body)
+      ) {
+        var projRec = roomProjectsCache.get(roomId);
+        var defaultProj =
+          (projRec &&
+            Array.isArray(projRec.projects) &&
+            projRec.projects[0] &&
+            projRec.projects[0].name) ||
+          'ligand';
+        var tagPrefix = '@ligand:' + defaultProj + ' ';
+        content.body = tagPrefix + content.body.replace(/^(?:@?ligand\b[:\s]*)/i, '');
+      }
     }
     return activeRoot;
   };
@@ -3884,6 +3919,7 @@
       }
     }
     threadUiState.open = true;
+    threadUiState.openedAt = Date.now();
     threadUiState.mode = 'thread';
     threadUiState.fromList = !!viaList;
     threadUiState.roomId = roomId;
@@ -3915,6 +3951,7 @@
     if (!roomId) return;
     navigateSidebarToRoomIfNeeded(roomId, sidebarAnchor);
     threadUiState.open = true;
+    threadUiState.openedAt = Date.now();
     threadUiState.mode = 'create';
     threadUiState.fromList = !!viaList;
     threadUiState.roomId = roomId;
@@ -3930,6 +3967,7 @@
   function openThreadListDrawer(roomId) {
     if (!roomId) return;
     threadUiState.open = true;
+    threadUiState.openedAt = Date.now();
     threadUiState.mode = 'list';
     threadUiState.fromList = false;
     threadUiState.roomId = roomId;
@@ -4317,7 +4355,13 @@
 
     resolveRoomKeyToId(roomKey).then(function (roomId) {
       if (!roomId || currentActiveRoomKey() !== roomKey) return;
-      if (threadUiState.open && threadUiState.roomId && threadUiState.roomId !== roomId) {
+      if (
+        threadUiState.open &&
+        threadUiState.roomId &&
+        threadUiState.roomId !== roomId &&
+        !threadUiState.navigatingToRoom &&
+        Date.now() - (threadUiState.openedAt || 0) > 800
+      ) {
         closeThreadDrawer();
       }
       renderMountedThreadSlots(false);

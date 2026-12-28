@@ -911,9 +911,18 @@ class PewterWebTests(unittest.TestCase):
           const folderApply = createSlot.querySelector('[data-pt-folder-apply]');
           folderInput.value = '~/src/bio-pipeline/';
           folderApply.click();
+          const bareFolderMsg = { msgtype: 'm.text', body: 'run quality checks' };
+          window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareFolderMsg);
+          if (
+            bareFolderMsg['net.intentiondense.pewter.folder'] !== 'src/bio-pipeline' ||
+            bareFolderMsg.body !== '@ligand:ligand run quality checks'
+          ) {
+            console.error('MISSING_AUTO_LIGAND_PREFIX_ON_FOLDER_JOB', bareFolderMsg);
+            process.exit(10);
+          }
           const msgContent = { msgtype: 'm.text', body: '@ligand:ligand ship it' };
           const sendTid = window.__pewterSendThreadId(ROOM_ID, 'm.room.message', msgContent);
-          if (sendTid || msgContent['net.intentiondense.pewter.folder'] !== 'src/bio-pipeline') {
+          if (sendTid || msgContent['net.intentiondense.pewter.folder'] !== 'src/bio-pipeline' || msgContent.body !== '@ligand:ligand ship it') {
             console.error('MISSING_FOLDER_CONTENT_KEY', sendTid, msgContent);
             process.exit(10);
           }
@@ -959,6 +968,142 @@ class PewterWebTests(unittest.TestCase):
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("NATIVE_THREADS_AND_JOBS_UI_OK", res.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
+    def test_full_bundle_patch_enables_supports_threads_and_prevents_timeline_reset_deadlock(self):
+        # Realistic minified Cinny + matrix-js-sdk surface exercising every sub1 patch in
+        # patch_cinny_main_bundle, including:
+        #  1. MatrixClient.prototype.supportsThreads() + X3e startClient({lazyLoadMembers:!0,threadSupport:!0})
+        #  2. Thread timelineSet resetLiveTimeline() race where T0 -> T1 flips N=false before
+        #     paginateEventTimeline finishes and emits TimelineReset #2 with all thread events.
+        mini_cinny = (
+            'const Cn={Annotation:"m.annotation",Replace:"m.replace",Thread:"m.thread"},'
+            'gg={Chronological:"chronological"},ot={Timeline:"Room.timeline",TimelineRefresh:"Room.timelineRefresh",TimelineReset:"Room.timelineReset",Redaction:"Room.redaction"},'
+            'Ht={Forward:"f",Backward:"b"},$p="$thread",o={jsx:(c,p,k)=>({c,p,k}),jsxs:(c,p,k)=>({c,p,k})};'
+            'const effects=[],p={useState:init=>{const box={v:typeof init==="function"?init():init};'
+            'return[box,fn=>{box.v=typeof fn==="function"?fn(box.v):fn}]},'
+            'useCallback:fn=>fn,useEffect:fn=>{effects.push(fn)},useRef:v=>({current:v})};'
+            'const Qq=t=>{var e,n;return((e=t.getRelation())==null?void 0:e.rel_type)===Cn.Annotation||'
+            '((n=t.getRelation())==null?void 0:n.rel_type)===Cn.Replace};'
+            'const BU=()=>({pendingEventOrdering:gg.Chronological,threadSupport:!1});'
+            'class MatrixClient{'
+            'constructor(){this.clientOpts={}}'
+            'getUserId(){return"@sylvia:pewter.intentiondense.net"}'
+            'startClient(opts){this.clientOpts=opts;return Promise.resolve(opts)}'
+            'supportsThreads(){var e;return((e=this.clientOpts)===null||e===void 0?void 0:e.threadSupport)||!1}'
+            'addThreadRelationIfNeeded(l,s){if(s)l["m.relates_to"]={rel_type:"m.thread",event_id:s}}'
+            'sendCompleteEvent(o){return Promise.resolve(o)}'
+            'sendEvent(e,n,r,i,a){var s,u,l,c;return!(n!=null&&n.startsWith($p))&&n!==null?(c=i,l=r,u=n,s=null):(c=a,l=i,u=r,s=n),this.addThreadRelationIfNeeded(l,s,e),this.sendCompleteEvent({roomId:e,threadId:s,eventObject:{type:u,content:l},txnId:c})}'
+            'getRoom(){return null}'
+            'getEventTimeline(ts,id){return Promise.resolve(ts.getTimelineForEvent(id))}'
+            '}'
+            'const X3e=async t=>{await t.startClient({lazyLoadMembers:!0})};'
+            'let activeClient=null;function ce(){if(!activeClient)throw new Error("MatrixClient not initialized!");return activeClient}'
+            'async function Ca(t,e,n){const r=t.getRoom(e);if(!r)return;const i=r.getLiveTimeline().getEvents(),a=r.getEventReadUpTo(t.getUserId());return[i,a,n]}'
+            'function uE(t,e){const n=t.getLiveTimeline().getEvents(),r=[];for(let i=n.length-1;i>=0&&(r.splice(r.length,0,...t.getUsersReadUpTo(n[i])),n[i].getId()!==e);i-=1);return r}'
+            'const UA=t=>t.getUnfilteredTimelineSet().getLiveTimeline(),KE=(t,e)=>t.getUnfilteredTimelineSet().getTimelineForEvent(e)??void 0,'
+            'YE=t=>t,h_=t=>[t],Rm=ts=>ts.reduce((a,x)=>a+x.getEvents().length,0),'
+            'GE=t=>{const e=h_(UA(t)),n=Rm(e);return{linkedTimelines:e,range:{start:0,end:n}}},'
+            'yMe=(t,e,i)=>t.getEventTimeline(e.getUnfilteredTimelineSet(),i),'
+            'xMe=(t,e)=>{p.useEffect(()=>{const n=(i,a,s,u,l)=>{(a==null?void 0:a.roomId)!==t.roomId||!l.liveEvent||e(i)};return t.on(ot.Timeline,n),()=>{t.removeListener(ot.Timeline,n)}})},'
+            'wMe=(t,e)=>{p.useEffect(()=>{const n=r=>{r.roomId===t.roomId&&e()};return t.on(ot.TimelineRefresh,n),()=>{t.removeListener(ot.TimelineRefresh,n)}})},'
+            'HA=(t,e=!1)=>{const n=t.getEventReadUpTo(t.client.getUserId()??"");if(!n)return;const r=KE(t,n),i=r&&YE(r,Ht.Forward);return{readUptoEventId:n,inLiveTimeline:i===t.getLiveTimeline(),scrollTo:e}};'
+            'function mountKMe(t){'
+            'const [Ue,lt]=p.useState(()=>GE(t));'
+            'const getN=()=>Ue.v.linkedTimelines[Ue.v.linkedTimelines.length-1]===UA(t);'
+            'let N=getN();'
+            'wMe(t,p.useCallback(()=>{N&&lt(GE(t))},[t,N]));'
+            'const ke=null,requestAnimationFrame=fn=>fn();'
+            '(ke&&YE(ke,Ht.Forward))===t.getLiveTimeline()&&requestAnimationFrame(()=>0);'
+            'const i=activeClient,hfe=()=>vF(t.getLiveTimeline(),ev=>N5(i,ev)),vF=(tl,fn)=>tl.getEvents().find(fn),N5=()=>!0;'
+            'var Or;function me(Dt,ke){const Ct=t.findEventById(Dt);if(!Ct)return;const Et=((Or=Eg(Dt,Ct,t.getUnfilteredTimelineSet()))==null?void 0:Or.getContent()["m.new_content"])??Ct.getContent(),{body:wt,formatted_body:Bn}=Et,{"m.relates_to":gi}=ke?{"m.relates_to":{rel_type:"m.thread",event_id:Dt}}:Ct.getWireContent();return[wt,Bn,gi]}'
+            'const Eg=()=>null,ab=(ts,id)=>[ts,id],Pe="$ev1",xe=()=>ab(t.getUnfilteredTimelineSet(),Pe);'
+            'const n="!r:p",R3="R3",ur=null,Ct=null,Y=!1,Fe=!0,we=()=>[1];'
+            'const m1={reply:ur&&o.jsx(R3,{room:t,timelineSet:Ct,x:1})},m2={reply:ur&&o.jsx(R3,{room:t,timelineSet:Ct,x:2})};'
+            'const hdr=!Y&&Fe&&we().length>0&&o.jsx("div",{});'
+            'const inp={editableName:"RoomInput",editor:t,placeholder:"Send a message..."};'
+            'return{Ue,rerender:()=>{N=getN()},rest:[hfe,me,xe,m1,m2,hdr,inp,Ca,uE,yMe,HA,BU]};'
+            '}'
+            'const et=()=>[!1],useRoom=()=>({roomId:"!r:p"}),bindKey=()=>{},Box="Box",Tl="Tl",Typ="Typ",Inp="Inp",Hdr="Hdr";'
+            'function Yee({eventId:t}){const e=p.useRef(null),n=p.useRef(null),[r]=et(Ze,"hideActivity"),i=useRoom(),{roomId:a}=i,s={},F=!0;'
+            'return bindKey(window,p.useCallback(()=>{const focusEditorTarget=e.current;return focusEditorTarget},[s])),o.jsxs(Box,{ref:n,children:[o.jsxs(Box,{grow:"Yes",direction:"Column",children:[o.jsx(Tl,{room:i,eventId:t,roomInputRef:e,editor:s},a),o.jsx(Typ,{room:i})]}),F&&o.jsx(Inp,{room:i,editor:s,roomId:a,fileDropContainerRef:n,ref:e})]})}'
+            'const Ze={};function XA({eventId:t,room:e}){const a=null,i=[],c={},Ctx="Ctx";const h=(a==null?void 0:a.roomId)===e.roomId||e.isCallRoom()||i.length>0;'
+            'return o.jsx(Ctx,{value:c,children:o.jsxs(Box,{grow:"Yes",children:[o.jsx("aside",{roomId:e.roomId,label:"room-nav-placeholder"}),!h&&o.jsxs(Box,{grow:"Yes",direction:"Column",children:[o.jsx(Hdr,{}),o.jsx(Box,{grow:"Yes",children:o.jsx(Yee,{eventId:t})})]})]})})}'
+            'export{MatrixClient,X3e,Qq,mountKMe,effects,ot,XA};'
+        )
+        patched = bpw.patch_cinny_main_bundle(mini_cinny)
+        self.assertIsNotNone(patched)
+        assert patched is not None
+
+        with tempfile.TemporaryDirectory() as td:
+            mod_path = Path(td) / "patched.mjs"
+            mod_path.write_text(patched, encoding="utf-8")
+            runner = f"""
+            import {{ pathToFileURL }} from 'node:url';
+            globalThis.window = globalThis;
+            window.addEventListener = () => {{}};
+            window.removeEventListener = () => {{}};
+            const mod = await import(pathToFileURL({json.dumps(str(mod_path))}).href);
+            const cli = new mod.MatrixClient();
+            if (cli.supportsThreads() !== true) process.exit(2);
+            await mod.X3e(cli);
+            if (cli.clientOpts.threadSupport !== true || cli.supportsThreads() !== true) process.exit(3);
+
+            // Simulate Thread timelineSet resetLiveTimeline() race:
+            // 1. Mount kMe on empty T0 (0 events)
+            // 2. resetLiveTimeline() swaps liveTimeline from T0 -> T1 (0 events) & kMe rerenders (N becomes false!)
+            // 3. paginateEventTimeline loads 27 events into T1 and emits Room.timelineReset(room, threadTS, true)
+            // Verify kMe updates range.end to 27 instead of deadlocking at 0!
+            const mkTL = (evs, tsRef) => ({{ getEvents: () => evs, getTimelineSet: () => tsRef }});
+            const listeners = new Map();
+            const threadTS = {{
+              live: null,
+              getLiveTimeline() {{ return this.live; }},
+              getTimelineForEvent() {{ return this.live; }},
+            }};
+            const T0 = mkTL([], threadTS);
+            threadTS.live = T0;
+            const roomTS = {{ getLiveTimeline: () => mkTL([], roomTS), getTimelineForEvent: () => null }};
+            const room = {{
+              roomId: '!research:pewter.intentiondense.net',
+              client: cli,
+              getUnfilteredTimelineSet: () => roomTS,
+              getLiveTimeline: () => roomTS.getLiveTimeline(),
+              getEventReadUpTo: () => null,
+              getUsersReadUpTo: () => [],
+              findEventById: () => null,
+              on(ev, fn) {{ (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); }},
+              removeListener() {{}},
+              emit(ev, ...args) {{ (listeners.get(ev) || []).forEach(fn => fn(...args)); }},
+            }};
+            window.__pewterActiveTS = (r) => r === room ? threadTS : null;
+            const mounted = mod.mountKMe(room);
+            for (const eff of mod.effects) eff();
+            if (mounted.Ue.v.range.end !== 0) process.exit(4);
+
+            // Swap T0 -> T1 before events arrive, then rerender so N flips to false!
+            const T1_events = [];
+            const T1 = mkTL(T1_events, threadTS);
+            threadTS.live = T1;
+            mounted.rerender();
+
+            // Populate 27 thread messages and emit final TimelineReset
+            for (let k = 0; k < 27; k++) T1_events.push({{ getId: () => '$e' + k }});
+            room.emit(mod.ot.TimelineReset, room, threadTS, true);
+            if (mounted.Ue.v.range.end !== 27 || mounted.Ue.v.linkedTimelines[0] !== T1) {{
+              console.error('DEADLOCKED_AT_RANGE', mounted.Ue.v.range);
+              process.exit(5);
+            }}
+
+            // Also verify live m.annotation reaction inside thread triggers xMe!
+            T1_events.push({{ getId: () => '$react1' }});
+            const reactEv = {{ isRelation: (rt) => rt === 'm.annotation' }};
+            room.emit(mod.ot.Timeline, reactEv, room, false, false, {{ timeline: T1, liveEvent: false }});
+            console.log('BUNDLE_PATCH_RACE_TEST_OK', mounted.Ue.v.range);
+            """
+            r = subprocess.run(["node", "--input-type=module", "-e", runner], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("BUNDLE_PATCH_RACE_TEST_OK", r.stdout)
 
 
 if __name__ == "__main__":
