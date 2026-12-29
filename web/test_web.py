@@ -762,7 +762,7 @@ class PewterWebTests(unittest.TestCase):
           getEventMapper: () => (raw) => ({ getContent: () => raw.content }),
         };
 
-        let pinnedEvents = ['$root1'];
+        let pinnedEvents = ['$root1', '$statusPin1'];
         const sentRequests = [];
         window.fetch = async (url, init) => {
           sentRequests.push({ url, init });
@@ -774,6 +774,22 @@ class PewterWebTests(unittest.TestCase):
               return { ok: true, status: 200, json: async () => ({ event_id: '$pinUpd' }) };
             }
             return { ok: true, status: 200, json: async () => ({ pinned: pinnedEvents }) };
+          }
+          if (url.includes('/event/%24statusPin1')) {
+            return {
+              ok: true, status: 200,
+              json: async () => ({
+                event_id: '$statusPin1',
+                sender: '@mica:pewter.intentiondense.net',
+                origin_server_ts: 3500,
+                type: 'm.room.message',
+                content: {
+                  msgtype: 'm.text',
+                  body: '📌 **Status — Preview refresh** (owner: Mica)\n- Step 1 done\n- `c30-04` running',
+                  'm.relates_to': { rel_type: 'm.thread', event_id: '$root1' },
+                },
+              })
+            };
           }
           if (url.includes('/threads')) {
             return {
@@ -833,7 +849,13 @@ class PewterWebTests(unittest.TestCase):
         eval(code);
 
         setTimeout(async () => {
-          const cardBtn = qa.querySelector('.pewter-thread-card');
+          const allCards = qa.querySelectorAll('.pewter-thread-card');
+          // In-thread pinned status reply ($statusPin1) MUST NOT appear as a separate 0-reply sidebar thread card!
+          if (allCards.length !== 1) {
+            console.error('IN_THREAD_PIN_POLLUTED_SIDEBAR_CARDS', allCards.length);
+            process.exit(2);
+          }
+          const cardBtn = allCards[0];
           if (!cardBtn) { console.error('NO_THREAD_CARD'); process.exit(2); }
           // Sidebar card includes #jobs waiting dot while keeping children[0] as title span
           if (!cardBtn.children[0].textContent.includes('Fix preview refresh') || !cardBtn.querySelector('.pewter-job-dot')) {
@@ -874,6 +896,28 @@ class PewterWebTests(unittest.TestCase):
             !jobBar.textContent.includes('2 of 4 agents · 1.2M / 5M tokens · 0:41 / 4 h')
           ) {
             console.error('BAD_JOBS_HEADER_BAR', jobBar && jobBar.textContent);
+            process.exit(6);
+          }
+
+          // Topbar slot ALSO renders in-thread pinned status banner ([data-pt-thread-pins="1"]) with collapse toggle & Unpin!
+          const pinBar = topSlot.querySelector('[data-pt-thread-pins="1"]');
+          if (
+            !pinBar ||
+            !pinBar.textContent.includes('Status — Preview refresh') ||
+            !pinBar.textContent.includes('Step 1 done') ||
+            !pinBar.querySelector('[data-pt-pin-body="1"]')
+          ) {
+            console.error('MISSING_IN_THREAD_PIN_BANNER', pinBar && pinBar.textContent);
+            process.exit(6);
+          }
+          topSlot.querySelector('[data-pt-pin-toggle="1"]').click();
+          if (topSlot.querySelector('[data-pt-pin-body="1"]')) {
+            console.error('PIN_BANNER_COLLAPSE_FAILED');
+            process.exit(6);
+          }
+          topSlot.querySelector('[data-pt-pin-toggle="1"]').click();
+          if (!topSlot.querySelector('[data-pt-pin-body="1"]')) {
+            console.error('PIN_BANNER_EXPAND_FAILED');
             process.exit(6);
           }
 
