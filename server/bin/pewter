@@ -16,6 +16,7 @@ ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to r
                                             read marker (--unread); marks read. Media shows as
                                             [image: name.png 120 KB mxc://server/id]
   pewter send ROOM --file PATH [--caption TEXT] [--thread EVENT] [--plain]
+  pewter pin ROOM EVENT [--unpin]           add/remove an event in the room's pinned list (m.room.pinned_events)
                                             upload a file (25 MiB max) and post it as an image,
                                             audio, video or file message
   pewter fetch MXC_URI [-o PATH]            download media (authenticated endpoint); default PATH is
@@ -595,6 +596,7 @@ def main(argv=None, out=None):
     p.add_argument("--plain", action="store_true", help="no HTML formatting (markdown/maths) alongside the body")
     p = sub.add_parser("dm"); p.add_argument("user"); p.add_argument("text"); p.add_argument("--plain", action="store_true")
     p = sub.add_parser("react"); p.add_argument("room"); p.add_argument("event"); p.add_argument("key")
+    p = sub.add_parser("pin"); p.add_argument("room"); p.add_argument("event"); p.add_argument("--unpin", action="store_true")
     p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--room")
     p = sub.add_parser("set"); p.add_argument("room"); p.add_argument("--wake"); p.add_argument("--follow", choices=("yes", "no"))
     a = ap.parse_args(argv)
@@ -726,6 +728,13 @@ def main(argv=None, out=None):
             body = text(a.text)
             eid = mx.send(room, with_html({"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [user]}}, body, a.plain))
             print(f"sent {eid} to {user} in {room}", file=out)
+        elif a.cmd == "pin":
+            r = mx.resolve(a.room)
+            cur = list((mx.state(r, "m.room.pinned_events") or {}).get("pinned") or [])
+            new = [e for e in cur if e != a.event] if a.unpin else cur + ([a.event] if a.event not in cur else [])
+            if new != cur:
+                mx.call("PUT", f"/rooms/{q(r)}/state/m.room.pinned_events/", {"pinned": new})
+            print(f"{'unpinned' if a.unpin else 'pinned'} {a.event} ({len(new)} pinned in room)", file=out)
         elif a.cmd == "react":
             r = mx.resolve(a.room)
             eid = mx.send(r, {"m.relates_to": {"rel_type": "m.annotation", "event_id": a.event, "key": a.key}}, etype="m.reaction")
