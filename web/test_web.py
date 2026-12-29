@@ -762,18 +762,42 @@ class PewterWebTests(unittest.TestCase):
           getEventMapper: () => (raw) => ({ getContent: () => raw.content }),
         };
 
-        let pinnedEvents = ['$root1', '$statusPin1'];
+        let pinnedEvents = ['$root1', '$legacyThreadReplyPin'];
+        let perThreadPins = ['$statusPin1'];
         const sentRequests = [];
         window.fetch = async (url, init) => {
           sentRequests.push({ url, init });
           if (url.includes('/_pewter/dictate/events')) return new Promise(() => {});
           if (url.includes('/directory/room/')) return { ok: true, status: 200, json: async () => ({ room_id: ROOM_ID }) };
+          if (url.includes('/net.intentiondense.pewter.thread_pins/%24root1')) {
+            if (init && init.method === 'PUT') {
+              perThreadPins = JSON.parse(init.body).pinned;
+              return { ok: true, status: 200, json: async () => ({ event_id: '$tpinUpd' }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ pinned: perThreadPins }) };
+          }
           if (url.includes('/m.room.pinned_events')) {
             if (init && init.method === 'PUT') {
               pinnedEvents = JSON.parse(init.body).pinned;
               return { ok: true, status: 200, json: async () => ({ event_id: '$pinUpd' }) };
             }
             return { ok: true, status: 200, json: async () => ({ pinned: pinnedEvents }) };
+          }
+          if (url.includes('/event/%24legacyThreadReplyPin')) {
+            return {
+              ok: true, status: 200,
+              json: async () => ({
+                event_id: '$legacyThreadReplyPin',
+                sender: '@weft:pewter.intentiondense.net',
+                origin_server_ts: 2500,
+                type: 'm.room.message',
+                content: {
+                  msgtype: 'm.text',
+                  body: 'Accidental channel-pinned thread reply',
+                  'm.relates_to': { rel_type: 'm.thread', event_id: '$otherRoot' },
+                },
+              })
+            };
           }
           if (url.includes('/event/%24statusPin1')) {
             return {
@@ -918,6 +942,13 @@ class PewterWebTests(unittest.TestCase):
           topSlot.querySelector('[data-pt-pin-toggle="1"]').click();
           if (!topSlot.querySelector('[data-pt-pin-body="1"]')) {
             console.error('PIN_BANNER_EXPAND_FAILED');
+            process.exit(6);
+          }
+          // Unpin button updates net.intentiondense.pewter.thread_pins/$root1!
+          topSlot.querySelector('[data-pt-unpin-event="$statusPin1"]').click();
+          await new Promise(r => setTimeout(r, 25));
+          if (perThreadPins.length !== 0 || topSlot.querySelector('[data-pt-thread-pins="1"]')) {
+            console.error('PER_THREAD_UNPIN_FAILED', perThreadPins);
             process.exit(6);
           }
 

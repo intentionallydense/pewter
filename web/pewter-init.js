@@ -627,7 +627,8 @@
       } else if (
         (method === 'PUT' || method === 'POST') &&
         (url.indexOf('/send/m.room.message/') !== -1 ||
-          url.indexOf('/state/m.room.pinned_events') !== -1)
+          url.indexOf('/state/m.room.pinned_events') !== -1 ||
+          url.indexOf('/state/net.intentiondense.pewter.thread_pins/') !== -1)
       ) {
         p.then(function (res) {
           if (res && res.ok) {
@@ -1762,6 +1763,10 @@
 
   var JOB_STATE_TYPE = 'net.intentiondense.pewter.job';
   var JOB_FOLDER_KEY = 'net.intentiondense.pewter.folder';
+  var THREAD_PINS_STATE_TYPE = 'net.intentiondense.pewter.thread_pins';
+  var roomThreadPinIdsCache = new Map(); // roomId -> Map<rootId, Array<eventId>>
+  var roomThreadPinsFetched = new Set(); // roomId + '|' + rootId
+  var roomThreadPinsInflight = new Map(); // roomId + '|' + rootId -> Promise
   var roomProjectsCache = new Map(); // roomId -> { projects: [...], canPickFolder: bool, loaded: bool }
   var roomDirsCache = new Map(); // roomId + '|' + relPath -> { dirs: [...], error: '' }
   var aliasToRoomId = new Map();
@@ -2771,6 +2776,14 @@
         } else if (ev.type === 'm.room.pinned_events') {
           roomDirty = true;
         } else if (
+          ev.type === THREAD_PINS_STATE_TYPE &&
+          typeof ev.state_key === 'string' &&
+          ev.state_key.charAt(0) === '$'
+        ) {
+          rememberThreadPinIds(rid, ev.state_key, ev.content || null);
+          jobsTouched = true;
+          roomDirty = true;
+        } else if (
           ev.type === JOB_STATE_TYPE &&
           typeof ev.state_key === 'string' &&
           ev.state_key.charAt(0) === '$' &&
@@ -3423,6 +3436,191 @@
     }
   }
 
+  function rememberThreadPinIds(roomId, rootId, content) {
+    if (!roomId || !rootId || rootId.charAt(0) !== '$') return;
+    var m = roomThreadPinIdsCache.get(roomId);
+    if (!m) {
+      m = new Map();
+      roomThreadPinIdsCache.set(roomId, m);
+    }
+    var list = Array.isArray(content && content.pinned)
+      ? content.pinned.filter(function (x) {
+          return typeof x === 'string' && x.charAt(0) === '$';
+        })
+      : [];
+    m.set(rootId, list);
+    roomThreadPinsFetched.add(roomId + '|' + rootId);
+    var rec = roomThreadsCache.get(roomId);
+    if (rec && rec.replyToRoot) {
+      for (var i = 0; i < list.length; i += 1) {
+        rec.replyToRoot.set(list[i], rootId);
+      }
+    }
+  }
+
+  function ensureThreadPinsForThread(roomId, rootId, force) {
+    if (!roomId || !rootId || rootId.charAt(0) !== '$' || !storedAccessToken()) {
+      return Promise.resolve([]);
+    }
+    var key = roomId + '|' + rootId;
+    if (!force && roomThreadPinsInflight.has(key)) {
+      return roomThreadPinsInflight.get(key);
+    }
+    var p = mxFetchJson(
+      '/_matrix/client/v3/rooms/' +
+        encodeURIComponent(roomId) +
+        '/state/' +
+        encodeURIComponent(THREAD_PINS_STATE_TYPE) +
+        '/' +
+        encodeURIComponent(rootId)
+    )
+      .catch(function () {
+        return { pinned: [] };
+      })
+      .then(function (data) {
+        rememberThreadPinIds(roomId, rootId, data);
+        var rm = roomThreadPinIdsCache.get(roomId);
+        var ids = (rm && rm.get(rootId)) || [];
+        return Promise.all(
+          ids.map(function (eid) {
+            return fetchSingleEventCached(roomId, eid);
+          })
+        );
+      })
+      .then(function (evs) {
+        roomThreadPinsInflight.delete(key);
+        renderMountedThreadSlots(true);
+        return evs;
+      })
+      .catch(function () {
+        roomThreadPinsInflight.delete(key);
+        return [];
+      });
+    roomThreadPinsInflight.set(key, p);
+    return p;
+  }
+
+  function resolveThreadPinnedEvents(roomId, rootId, rec) {
+    if (!roomId || !rootId) return [];
+    var ids = null;
+    var cli = window.__pewterMatrixClient;
+    var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
+    if (room && room.currentState && typeof room.currentState.getStateEvents === 'function') {
+      var stEv = room.currentState.getStateEvents(THREAD_PINS_STATE_TYPE, rootId);
+      var stContent = stEv && typeof stEv.getContent === 'function' ? stEv.getContent() : null;
+      if (stContent && Array.isArray(stContent.pinned)) {
+        ids = stContent.pinned.filter(function (x) {
+          return typeof x === 'string' && x.charAt(0) === '$';
+        });
+        rememberThreadPinIds(roomId, rootId, { pinned: ids });
+      }
+    }
+    if (!ids) {
+      var rm = roomThreadPinIdsCache.get(roomId);
+      if (rm && rm.has(rootId)) {
+        ids = rm.get(rootId) || [];
+      }
+    }
+    var key = roomId + '|' + rootId;
+    if (!ids && !roomThreadPinsFetched.has(key) && !roomThreadPinsInflight.has(key)) {
+      ensureThreadPinsForThread(roomId, rootId, false);
+    }
+
+    var ordered = [];
+    var seen = new Set();
+    var missingIds = [];
+    if (Array.isArray(ids)) {
+      for (var i = ids.length - 1; i >= 0; i -= 1) {
+        var eid = ids[i];
+        if (!eid || seen.has(eid)) continue;
+        seen.add(eid);
+        var cachedEv = eventByIdCache.get(roomId + '|' + eid);
+        var liveEv =
+          !cachedEv && room && typeof room.findEventById === 'function'
+            ? room.findEventById(eid)
+            : null;
+        if (cachedEv) {
+          if (!(cachedEv.unsigned && cachedEv.unsigned.redacted_because)) {
+            ordered.push(cachedEv);
+          }
+        } else if (liveEv) {
+          ordered.push({
+            event_id: eid,
+            sender: typeof liveEv.getSender === 'function' ? liveEv.getSender() : liveEv.sender,
+            origin_server_ts:
+              typeof liveEv.getTs === 'function' ? liveEv.getTs() : liveEv.origin_server_ts,
+            content: effectiveEventRecord(liveEv).content,
+          });
+        } else {
+          missingIds.push(eid);
+        }
+      }
+    }
+    if (missingIds.length > 0 && !roomThreadPinsInflight.has(key)) {
+      var mp = Promise.all(
+        missingIds.map(function (eid) {
+          return fetchSingleEventCached(roomId, eid);
+        })
+      ).then(function () {
+        roomThreadPinsInflight.delete(key);
+        renderMountedThreadSlots(true);
+      });
+      roomThreadPinsInflight.set(key, mp);
+    }
+
+    var legacy = (rec && rec.threadPinsByRoot && rec.threadPinsByRoot.get(rootId)) || [];
+    for (var j = 0; j < legacy.length; j += 1) {
+      var lev = legacy[j];
+      if (lev && lev.event_id && !seen.has(lev.event_id)) {
+        seen.add(lev.event_id);
+        ordered.push(lev);
+      }
+    }
+    return ordered;
+  }
+
+  function unpinThreadEvent(roomId, rootId, eventId) {
+    if (!roomId || !rootId || !eventId) return;
+    var statePath =
+      '/_matrix/client/v3/rooms/' +
+      encodeURIComponent(roomId) +
+      '/state/' +
+      encodeURIComponent(THREAD_PINS_STATE_TYPE) +
+      '/' +
+      encodeURIComponent(rootId);
+    mxFetchJson(statePath)
+      .catch(function () {
+        return { pinned: [] };
+      })
+      .then(function (cur) {
+        var list = Array.isArray(cur && cur.pinned) ? cur.pinned.slice() : [];
+        var next = list.filter(function (x) {
+          return x !== eventId;
+        });
+        if (next.length !== list.length) {
+          rememberThreadPinIds(roomId, rootId, { pinned: next });
+          return mxFetchJson(statePath, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pinned: next }),
+          });
+        }
+        return unpinRoomEvent(roomId, eventId);
+      })
+      .then(function () {
+        threadUiState.error = '';
+        renderMountedThreadSlots(true);
+        invalidateRoomThreads(roomId, true);
+      })
+      .catch(function (err) {
+        threadUiState.error =
+          err && err.status === 403
+            ? 'Moderator permission required to update thread pins.'
+            : (err && err.message) || 'Could not unpin message.';
+        renderMountedThreadSlots(true);
+      });
+  }
+
   function isThreadPinCollapsed(rootId) {
     try {
       return window.localStorage.getItem('pewter_thread_pin_collapsed:' + rootId) === '1';
@@ -3600,7 +3798,7 @@
             unpinBtn.title = 'Unpin message';
             unpinBtn.textContent = 'Unpin';
             unpinBtn.addEventListener('click', function () {
-              unpinRoomEvent(roomId, pev.event_id);
+              unpinThreadEvent(roomId, rootId, pev.event_id);
             });
             entryTop.appendChild(unpinBtn);
           }
@@ -3637,8 +3835,7 @@
     var roomLabel = roomDisplayLabel(roomId);
     var rec = roomThreadsCache.get(roomId);
     var isPinned = !!(mode === 'thread' && rec && rec.pinnedSet && rec.pinnedSet.has(rootId));
-    var threadPins =
-      (mode === 'thread' && rec && rec.threadPinsByRoot && rec.threadPinsByRoot.get(rootId)) || [];
+    var threadPins = mode === 'thread' ? resolveThreadPinnedEvents(roomId, rootId, rec) : [];
     var pinCollapsed = mode === 'thread' && rootId ? isThreadPinCollapsed(rootId) : false;
     var pinSig =
       threadPins
