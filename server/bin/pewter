@@ -689,6 +689,7 @@ def main(argv=None, out=None):
             content = media_content(mx, a.file, caption)
             if caption:
                 with_html(content, caption, a.plain)
+                content["m.mentions"] = mentions_for(mx, r, caption)   # Mica 12-29: captions didn't ping
             if a.thread:
                 content["m.relates_to"] = {"rel_type": "m.thread", "event_id": a.thread, "is_falling_back": True,
                                            "m.in_reply_to": {"event_id": a.thread}}
