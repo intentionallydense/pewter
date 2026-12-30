@@ -163,7 +163,7 @@ DICTATE_MAX_WAIT_S = 55.0  # long-poll ceiling (nginx proxy_read_timeout is 70 s
 DICTATE_SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 DICTATE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
-JOB_ROUTE_RE = re.compile(r"^/_pewter/jobs/((?:swm|ses)_[A-Za-z0-9_]{1,64})/(pause|resume|stop)$")
+JOB_ROUTE_RE = re.compile(r"^/_pewter/jobs/((?:swm|ses)_[A-Za-z0-9_]{1,64})/(pause|resume|stop|finish)$")
 ROOM_ID_RE = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")
 LIGAND_SENDER_RE = re.compile(r"^@ligand(?:-[A-Za-z0-9._=/+-]+)?:", re.IGNORECASE)
 JOB_STATE_TYPE = "net.intentiondense.pewter.job"
@@ -525,8 +525,11 @@ def make_handler(svc: TranscribeService):
             state = self._fetch_room_state(mx_token, room_id)
             if state is None:
                 return
-            if room_power_from_state(state, user_id) < MODERATOR_PL:
+            pl = room_power_from_state(state, user_id)
+            if pl < MODERATOR_PL:
                 return self._json(HTTPStatus.FORBIDDEN, {"error": "moderator or admin power (>= 50) required"})
+            if action == "finish" and pl < ADMIN_PL:
+                return self._json(HTTPStatus.FORBIDDEN, {"error": "admin power (>= 100) required to finish a VM job"})
 
             # Only trust `net.intentiondense.pewter.job` state events authored by `@ligand` (or `@ligand-*`),
             # so a power-50 moderator cannot forge a state event binding buttons to another room's job.
@@ -548,15 +551,23 @@ def make_handler(svc: TranscribeService):
             if ligand_key is None:
                 return
 
+            lig_timeout = 15
             if target_id.startswith("swm_"):
+                if action == "finish":
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "swarms do not support finish"})
                 lig_verb = "end" if action == "stop" else action
                 lig_path = f"/api/swarms/{target_id}/{lig_verb}"
                 fwd_body = {"limits": payload["limits"]} if (action == "resume" and isinstance(payload.get("limits"), dict)) else {}
             else:
-                if action != "stop":
-                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "single sessions only support stop"})
-                lig_path = f"/api/sessions/{target_id}/interrupt"
-                fwd_body = {}
+                if action == "stop":
+                    lig_path = f"/api/sessions/{target_id}/interrupt"
+                    fwd_body = {}
+                elif action == "finish":
+                    lig_path = f"/api/sessions/{target_id}/vm/finish"
+                    fwd_body = {"push": payload["push"]} if isinstance(payload.get("push"), bool) else {}
+                    lig_timeout = 120
+                else:
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "single sessions only support stop or finish"})
 
             lig_req = urllib.request.Request(
                 f"{svc.ligand_url}{lig_path}",
@@ -570,7 +581,7 @@ def make_handler(svc: TranscribeService):
                 method="POST",
             )
             try:
-                with _NO_REDIRECT_OPENER.open(lig_req, timeout=15) as lresp:
+                with _NO_REDIRECT_OPENER.open(lig_req, timeout=lig_timeout) as lresp:
                     ldata = json.loads(lresp.read(65536).decode("utf-8") or "{}")
                     return self._json(HTTPStatus.OK, {"ok": True, "target_id": target_id, "action": action, "user_id": user_id, "ligand": ldata})
             except urllib.error.HTTPError as e:
@@ -579,7 +590,7 @@ def make_handler(svc: TranscribeService):
                     msg = err_body.get("error") or f"ligand HTTP {e.code}"
                 except ValueError:
                     msg = f"ligand HTTP {e.code}"
-                status = e.code if e.code in (400, 404, 409) else HTTPStatus.BAD_GATEWAY
+                status = e.code if e.code in (400, 403, 404, 409, 503) else HTTPStatus.BAD_GATEWAY
                 return self._json(status, {"error": str(msg)[:240]})
             except (urllib.error.URLError, OSError, ValueError):
                 return self._json(HTTPStatus.BAD_GATEWAY, {"error": "cannot reach ligand"})

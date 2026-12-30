@@ -1968,6 +1968,7 @@
       '.pt-job-pill[data-state="waiting"]{color:var(--pt-warning);box-shadow:inset 0 0 0 1px var(--pt-warning);}',
       '.pt-job-pill[data-state="running"]{color:var(--pt-success);}',
       '.pt-job-pill[data-state="stopped"],.pt-job-pill[data-state="failed"]{color:var(--pt-critical);}',
+      '.pt-job-pill[data-state="done"]{color:var(--pt-on-sv);opacity:.82;}',
       '.pt-job-proj{font-family:monospace;font-size:.75rem;padding:.125rem .4375rem;border-radius:.25rem;' +
         'background:var(--pt-surface);box-shadow:inset 0 0 0 1px var(--pt-sv-line);opacity:.9;}',
       '.pt-job-backend{display:inline-flex;align-items:center;font-family:monospace;font-size:.75rem;font-weight:600;' +
@@ -3430,9 +3431,22 @@
       })
       .then(function () {
         roomJobsInflight.delete(key);
-        var nextState = action === 'pause' ? 'paused' : action === 'resume' ? 'running' : 'stopped';
+        var nextState =
+          action === 'pause'
+            ? 'paused'
+            : action === 'resume'
+              ? 'running'
+              : action === 'finish'
+                ? 'done'
+                : 'stopped';
+        var patch = { state: nextState, waiting_for_human: false, updated_at: Date.now() / 1000 };
+        if (action === 'finish') {
+          var curJob = getJobStateForThread(roomId, rootId);
+          var curVm = curJob && typeof curJob.vm === 'object' ? curJob.vm : {};
+          patch.vm = Object.assign({}, curVm, { state: 'deleted' });
+        }
         roomJobsOptimistic.set(key, {
-          patch: { state: nextState, waiting_for_human: false, updated_at: Date.now() / 1000 },
+          patch: patch,
           expiresAt: Date.now() + 8000,
         });
         renderMountedThreadSlots(true);
@@ -3516,6 +3530,11 @@
     var swarmId = typeof job.swarm_id === 'string' && job.swarm_id.indexOf('swm_') === 0 ? job.swarm_id : '';
     var sessionId = typeof job.session_id === 'string' && job.session_id.indexOf('ses_') === 0 ? job.session_id : '';
     var busy = roomJobsInflight.has(roomId + '|' + rootId);
+    var projRec = roomProjectsCache.get(roomId);
+    var canAdminJob = !projRec || projRec.canPickFolder !== false;
+    var vmLive = Boolean(
+      vmInfo && vmInfo.state !== 'deleted' && vmInfo.state !== 'reaped' && vmInfo.state !== 'stopped'
+    );
     var controls = document.createElement('div');
     controls.className = 'pt-job-controls';
 
@@ -3543,8 +3562,31 @@
       controls.appendChild(resBtn);
     }
 
+    if (sessionId && vmLive && canAdminJob) {
+      var finishBtn = document.createElement('button');
+      finishBtn.type = 'button';
+      finishBtn.className = 'pt-job-btn';
+      finishBtn.setAttribute('data-pt-job-action', 'finish');
+      finishBtn.disabled = busy || uiState === 'running';
+      finishBtn.textContent = 'Finish VM';
+      finishBtn.title =
+        uiState === 'running'
+          ? 'Wait for the current turn to end (or click Stop first) before pushing & deleting the VM'
+          : 'Push branch to GitHub & delete throwaway VM';
+      finishBtn.addEventListener('click', function () {
+        sendJobControlAction(roomId, rootId, sessionId, 'finish');
+      });
+      controls.appendChild(finishBtn);
+    }
+
     var stopTarget = swarmId || sessionId;
-    if (stopTarget && (uiState === 'running' || uiState === 'waiting' || uiState === 'paused')) {
+    var showStop = Boolean(
+      stopTarget &&
+        (swarmId || !vmLive
+          ? uiState === 'running' || uiState === 'waiting' || uiState === 'paused'
+          : uiState === 'running')
+    );
+    if (showStop) {
       var stopBtn = document.createElement('button');
       stopBtn.type = 'button';
       stopBtn.className = 'pt-job-btn';
@@ -4039,6 +4081,9 @@
         .join(',') + (pinCollapsed ? '|c1' : '|c0');
     var tc = mode === 'thread' ? activeThreadTitleAndCount(roomId, rootId) : { title: '', count: 0 };
     var job = mode === 'thread' ? getJobStateForThread(roomId, rootId) : null;
+    if (job) loadJobsProjectsForRoom(roomId);
+    var topProjRec = roomProjectsCache.get(roomId);
+    var canAdminTop = !topProjRec || topProjRec.canPickFolder !== false;
     var jobUi = job ? normalizedJobUiState(job) : '';
     var jobMetrics = job ? formatJobMetricsSummary(job, jobUi) : '';
     var errMsg = threadUiState.error || threadUiState.jobError || '';
@@ -4063,6 +4108,7 @@
       jobFolder,
       jobVmInfo ? jobVmInfo.sig : '',
       jobBackendInfo ? jobBackendInfo.id : '',
+      canAdminTop ? 'adm1' : 'adm0',
       busyJob ? 'b1' : 'b0',
       errMsg,
     ].join('|');

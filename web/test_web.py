@@ -724,6 +724,7 @@ class PewterWebTests(unittest.TestCase):
         const fakeThreads = new Map();
         const fakeJobState = {
           swarm_id: 'swm_alpha1',
+          session_id: 'ses_vm1',
           project: 'ligand',
           backend: 'claude-code',
           state: 'running',
@@ -830,7 +831,7 @@ class PewterWebTests(unittest.TestCase):
               })
             };
           }
-          if (url.includes('/_pewter/jobs/swm_alpha1/pause')) {
+          if (url.includes('/_pewter/jobs/swm_alpha1/pause') || url.includes('/_pewter/jobs/ses_vm1/finish')) {
             return { ok: true, status: 200, json: async () => ({ ok: true }) };
           }
           return { ok: true, status: 200, json: async () => ({}) };
@@ -976,6 +977,27 @@ class PewterWebTests(unittest.TestCase):
           const updatedJobBar = topSlot.querySelector('.pt-job-bar');
           if (!updatedJobBar || !updatedJobBar.textContent.includes('Paused') || !updatedJobBar.querySelector('[data-pt-job-action="resume"]')) {
             console.error('MISSING_OPTIMISTIC_PAUSED_STATE', updatedJobBar && updatedJobBar.textContent);
+            process.exit(9);
+          }
+
+          // Click [Finish VM] -> POST /_pewter/jobs/ses_vm1/finish & optimistic "Done" + "VM deleted" UI!
+          const finishBtn = updatedJobBar.querySelector('[data-pt-job-action="finish"]');
+          if (!finishBtn || finishBtn.disabled) { console.error('NO_FINISH_VM_BTN', finishBtn); process.exit(9); }
+          finishBtn.click();
+          await new Promise(r => setTimeout(r, 25));
+          const finishReq = sentRequests.find(x => x.url.includes('/_pewter/jobs/ses_vm1/finish'));
+          if (!finishReq || finishReq.init.headers.Authorization !== 'Bearer tok_jobs' || JSON.parse(finishReq.init.body).room_id !== ROOM_ID) {
+            console.error('BAD_FINISH_VM_REQUEST', finishReq);
+            process.exit(9);
+          }
+          const finishedJobBar = topSlot.querySelector('.pt-job-bar');
+          if (
+            !finishedJobBar ||
+            !finishedJobBar.textContent.includes('Done') ||
+            !finishedJobBar.textContent.includes('VM deleted · cx22 · €0.002') ||
+            finishedJobBar.querySelector('[data-pt-job-action="finish"]')
+          ) {
+            console.error('MISSING_OPTIMISTIC_DONE_VM_DELETED_STATE', finishedJobBar && finishedJobBar.textContent);
             process.exit(9);
           }
 
