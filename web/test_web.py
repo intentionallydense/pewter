@@ -168,6 +168,7 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("openThreadListDrawer", init_js)
         self.assertIn("buildJobHeaderBarDom", init_js)
         self.assertIn("net.intentiondense.pewter.job", init_js)
+        self.assertIn("net.intentiondense.pewter.vm", init_js)
         self.assertIn("/_pewter/jobs/", init_js)
         self.assertNotIn("pewter-thread-drawer", init_js)
 
@@ -732,6 +733,7 @@ class PewterWebTests(unittest.TestCase):
           token_budget: 5000000,
           elapsed_s: 2460,
           wall_budget_s: 14400,
+          vm: { state: 'running', server_type: 'cx22', cost_eur: 0.002, branch: 'refs/heads/ligand/job-alpha1' },
           members: [{ name: 'lead', model: 'deepseek-v4-pro', state: 'working', tokens: 640000 }],
         };
         const fakeRoom = {
@@ -881,8 +883,12 @@ class PewterWebTests(unittest.TestCase):
           }
           const cardBtn = allCards[0];
           if (!cardBtn) { console.error('NO_THREAD_CARD'); process.exit(2); }
-          // Sidebar card includes #jobs waiting dot while keeping children[0] as title span
-          if (!cardBtn.children[0].textContent.includes('Fix preview refresh') || !cardBtn.querySelector('.pewter-job-dot')) {
+          // Sidebar card includes #jobs waiting dot + VM micro-chip while keeping children[0] as title span
+          if (
+            !cardBtn.children[0].textContent.includes('Fix preview refresh') ||
+            !cardBtn.querySelector('.pewter-job-dot') ||
+            !cardBtn.querySelector('.pewter-job-vm-chip')
+          ) {
             console.error('BAD_SIDEBAR_JOB_CARD', cardBtn.children.map(c => c.className));
             process.exit(3);
           }
@@ -911,12 +917,14 @@ class PewterWebTests(unittest.TestCase):
             process.exit(5);
           }
 
-          // Topbar slot renders thread title + #jobs live status/budget bar ("Waiting for you", "2 of 4 agents · 1.2M / 5M tokens · 0:41 / 4 h")
+          // Topbar slot renders thread title + #jobs live status/budget bar + VM badge & pushed branch!
           const jobBar = topSlot.querySelector('.pt-job-bar');
           if (
             !jobBar ||
             !jobBar.textContent.includes('Waiting for you') ||
             !jobBar.textContent.includes('@ligand:ligand') ||
+            !jobBar.textContent.includes('VM live · cx22 · €0.002') ||
+            !jobBar.textContent.includes('⎇ ligand/job-alpha1') ||
             !jobBar.textContent.includes('2 of 4 agents · 1.2M / 5M tokens · 0:41 / 4 h')
           ) {
             console.error('BAD_JOBS_HEADER_BAR', jobBar && jobBar.textContent);
@@ -978,6 +986,28 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_CREATE_SLOT');
             process.exit(10);
           }
+          // Verify Throwaway VM toggle attaches net.intentiondense.pewter.vm=true, clears folder picker,
+          // and toggling back restores folder picker cleanly!
+          const vmToggle = createSlot.querySelector('[data-pt-vm-toggle]');
+          if (!vmToggle) { console.error('NO_VM_TOGGLE'); process.exit(10); }
+          vmToggle.click();
+          if (createSlot.querySelector('[data-pt-folder-picker]')) {
+            console.error('VM_MODE_SHOULD_HIDE_LOCAL_FOLDER_PICKER');
+            process.exit(10);
+          }
+          const bareVmMsg = { msgtype: 'm.text', body: 'build throwaway vm check' };
+          window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareVmMsg);
+          if (
+            bareVmMsg['net.intentiondense.pewter.vm'] !== true ||
+            'net.intentiondense.pewter.folder' in bareVmMsg ||
+            bareVmMsg.body !== '@ligand:ligand build throwaway vm check'
+          ) {
+            console.error('BAD_VM_MESSAGE_CONTENT_KEYS', bareVmMsg);
+            process.exit(10);
+          }
+          // Toggle VM back off to verify standard ~/ folder picker flow still works identically
+          createSlot.querySelector('[data-pt-vm-toggle]').click();
+
           const folderToggle = createSlot.querySelector('[data-pt-folder-toggle]');
           if (!folderToggle) { console.error('NO_FOLDER_TOGGLE'); process.exit(10); }
           folderToggle.click();
