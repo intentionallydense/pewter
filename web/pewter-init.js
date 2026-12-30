@@ -1802,6 +1802,7 @@
     createSig: '',
     selectedFolder: '',
     selectedVm: false,
+    selectedBackend: '',
     folderBrowserOpen: false,
     folderBrowsePath: '',
     jobTimerId: null,
@@ -1969,6 +1970,9 @@
       '.pt-job-pill[data-state="stopped"],.pt-job-pill[data-state="failed"]{color:var(--pt-critical);}',
       '.pt-job-proj{font-family:monospace;font-size:.75rem;padding:.125rem .4375rem;border-radius:.25rem;' +
         'background:var(--pt-surface);box-shadow:inset 0 0 0 1px var(--pt-sv-line);opacity:.9;}',
+      '.pt-job-backend{display:inline-flex;align-items:center;font-family:monospace;font-size:.75rem;font-weight:600;' +
+        'padding:.125rem .4375rem;border-radius:.25rem;background:var(--pt-surface);color:var(--pt-primary);' +
+        'box-shadow:inset 0 0 0 1px var(--pt-sv-line);}',
       '.pt-job-vm{display:inline-flex;align-items:center;gap:.3rem;font-family:monospace;font-size:.75rem;font-weight:600;' +
         'padding:.125rem .4375rem;border-radius:.25rem;background:var(--pt-surface);color:var(--pt-primary);' +
         'box-shadow:inset 0 0 0 1px var(--pt-sv-line);}',
@@ -2040,6 +2044,7 @@
       '.pt-starter-chip:hover,.pt-starter-chip:focus-visible{background:var(--pt-surface-hover);}',
       '.pt-starter-chip[aria-pressed="true"]{background:var(--pt-primary);color:var(--pt-on-primary);box-shadow:none;}',
       '.pt-starter-chip[aria-pressed="true"]:hover,.pt-starter-chip[aria-pressed="true"]:focus-visible{background:var(--pt-primary-hover);}',
+      '.pt-starter-chip:disabled{opacity:.42;cursor:default;}',
       '.pt-text-btn{align-self:flex-start;display:inline-flex;align-items:center;height:2rem;margin-top:.25rem;' +
         'padding:0 .75rem;border-radius:.5rem;background:var(--pt-primary);color:var(--pt-on-primary);' +
         'font-size:.875rem;line-height:1.125rem;font-weight:500;}',
@@ -3031,7 +3036,7 @@
       evType === 'm.room.message' &&
       content &&
       typeof content === 'object' &&
-      (threadUiState.selectedVm || threadUiState.selectedFolder) &&
+      (threadUiState.selectedVm || threadUiState.selectedFolder || threadUiState.selectedBackend) &&
       isJobsRoom(roomId)
     ) {
       if (threadUiState.selectedVm) {
@@ -3043,8 +3048,7 @@
         threadUiState.open &&
         threadUiState.mode === 'create' &&
         threadUiState.roomId === roomId &&
-        typeof content.body === 'string' &&
-        !/@ligand:[A-Za-z0-9_.-]+/.test(content.body)
+        typeof content.body === 'string'
       ) {
         var projRec = roomProjectsCache.get(roomId);
         var defaultProj =
@@ -3053,8 +3057,31 @@
             projRec.projects[0] &&
             projRec.projects[0].name) ||
           'ligand';
-        var tagPrefix = '@ligand:' + defaultProj + ' ';
-        content.body = tagPrefix + content.body.replace(/^(?:@?ligand\b[:\s]*)/i, '');
+        var bk =
+          (threadUiState.selectedVm || threadUiState.selectedFolder) &&
+          (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy')
+            ? ''
+            : threadUiState.selectedBackend;
+        var hasMention = /@ligand:[A-Za-z0-9_.-]+/.test(content.body);
+        if (!hasMention && (threadUiState.selectedVm || threadUiState.selectedFolder || bk)) {
+          var tagPrefix = '@ligand:' + defaultProj + (bk ? ' ' + bk : '') + ' ';
+          content.body = tagPrefix + content.body.replace(/^(?:@?ligand\b[:\s]*)/i, '');
+          if (typeof content.formatted_body === 'string') {
+            content.formatted_body = escapeHtml(tagPrefix) + content.formatted_body;
+          }
+        } else if (hasMention && bk) {
+          var mentionWithoutBackend =
+            /(@ligand:[A-Za-z0-9][\w.-]{0,63})(?![ \t]+(?:cc|claude-code|agy|antigravity|native)(?=$|[\s.,:;!?]))/i;
+          if (mentionWithoutBackend.test(content.body)) {
+            content.body = content.body.replace(mentionWithoutBackend, '$1 ' + bk);
+            if (typeof content.formatted_body === 'string') {
+              content.formatted_body = content.formatted_body.replace(
+                mentionWithoutBackend,
+                '$1 ' + escapeHtml(bk)
+              );
+            }
+          }
+        }
       }
     }
     return activeRoot;
@@ -3095,6 +3122,7 @@
           capturedCreate = false;
           threadUiState.selectedFolder = '';
           threadUiState.selectedVm = false;
+          threadUiState.selectedBackend = '';
           threadUiState.folderBrowserOpen = false;
           mxFetchJson(
             '/_matrix/client/v3/rooms/' +
@@ -3227,6 +3255,33 @@
       default:
         return vState ? 'VM ' + vState : 'VM';
     }
+  }
+
+  function formatJobBackendInfo(job) {
+    var raw = job && typeof job.backend === 'string' ? job.backend.trim().toLowerCase() : '';
+    if (!raw || raw === 'native') return null;
+    if (raw === 'claude-code' || raw === 'cc') {
+      return {
+        id: 'claude-code',
+        barLabel: 'Claude Code',
+        compact: 'CC',
+        tooltip: 'Backend: Claude Code',
+      };
+    }
+    if (raw === 'agy' || raw === 'antigravity') {
+      return {
+        id: 'agy',
+        barLabel: 'Antigravity',
+        compact: 'AGY',
+        tooltip: 'Backend: Antigravity',
+      };
+    }
+    return {
+      id: raw,
+      barLabel: raw,
+      compact: raw.toUpperCase(),
+      tooltip: 'Backend: ' + raw,
+    };
   }
 
   function formatJobVmInfo(job) {
@@ -3416,6 +3471,16 @@
       proj.textContent = projText && folderText ? projText + ' → ' + folderText : projText || folderText;
       if (folderText) proj.title = folderText;
       bar.appendChild(proj);
+    }
+
+    var backendInfo = formatJobBackendInfo(job);
+    if (backendInfo) {
+      var bkBadge = document.createElement('span');
+      bkBadge.className = 'pt-job-backend';
+      bkBadge.setAttribute('data-pt-job-backend', backendInfo.id);
+      bkBadge.textContent = backendInfo.barLabel;
+      bkBadge.title = backendInfo.tooltip;
+      bar.appendChild(bkBadge);
     }
 
     var vmInfo = formatJobVmInfo(job);
@@ -3982,6 +4047,7 @@
 
     var jobFolder = job ? String(job.cwd || job.folder || job.path || '') : '';
     var jobVmInfo = job ? formatJobVmInfo(job) : null;
+    var jobBackendInfo = job ? formatJobBackendInfo(job) : null;
     var sig = [
       mode,
       roomId,
@@ -3996,6 +4062,7 @@
       jobMetrics,
       jobFolder,
       jobVmInfo ? jobVmInfo.sig : '',
+      jobBackendInfo ? jobBackendInfo.id : '',
       busyJob ? 'b1' : 'b0',
       errMsg,
     ].join('|');
@@ -4165,6 +4232,7 @@
       jobsRoom ? 'jobs' : 'std',
       threadUiState.selectedFolder,
       threadUiState.selectedVm ? 'vm1' : 'vm0',
+      threadUiState.selectedBackend,
       threadUiState.folderBrowserOpen ? 'fb1' : 'fb0',
       threadUiState.folderBrowsePath,
       JSON.stringify(projInfo.projects),
@@ -4197,11 +4265,51 @@
         chip.setAttribute('data-pt-starter-project', proj);
         chip.textContent = pFolder ? '@ligand:' + proj + ' (' + pFolder + ')' : '@ligand:' + proj;
         chip.addEventListener('click', function () {
-          insertDictatedText('@ligand:' + proj + ' ', { submit: false });
+          var suffix = threadUiState.selectedBackend ? ' ' + threadUiState.selectedBackend + ' ' : ' ';
+          insertDictatedText('@ligand:' + proj + suffix, { submit: false });
         });
         chips.appendChild(chip);
       });
       card.appendChild(chips);
+
+      var bkBox = document.createElement('div');
+      bkBox.className = 'pt-folder-box';
+      bkBox.setAttribute('data-pt-backend-picker', '1');
+      var bkHead = document.createElement('div');
+      bkHead.className = 'pt-folder-head';
+      var bkLabel = document.createElement('span');
+      bkLabel.textContent = 'Backend:';
+      bkHead.appendChild(bkLabel);
+      var bkChips = document.createElement('div');
+      bkChips.className = 'pt-starter-chips';
+      bkChips.style.marginTop = '0';
+      var sandboxLocked = Boolean(threadUiState.selectedVm || threadUiState.selectedFolder);
+      [
+        { id: '', label: 'Default' },
+        { id: 'cc', label: 'Claude Code', unsandboxedOnly: true },
+        { id: 'agy', label: 'Antigravity', unsandboxedOnly: true },
+        { id: 'native', label: 'Native' },
+      ].forEach(function (opt) {
+        var bBtn = document.createElement('button');
+        bBtn.type = 'button';
+        bBtn.className = 'pt-starter-chip';
+        bBtn.setAttribute('data-pt-backend-choice', opt.id || 'default');
+        var active = threadUiState.selectedBackend === opt.id;
+        bBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        bBtn.textContent = opt.label;
+        if (opt.unsandboxedOnly && sandboxLocked) {
+          bBtn.disabled = true;
+          bBtn.title = 'Claude Code & Antigravity run unsandboxed only (disable Throwaway VM / ~/ folder first)';
+        }
+        bBtn.addEventListener('click', function () {
+          threadUiState.selectedBackend = opt.id;
+          renderMountedThreadSlots(true);
+        });
+        bkChips.appendChild(bBtn);
+      });
+      bkHead.appendChild(bkChips);
+      bkBox.appendChild(bkHead);
+      card.appendChild(bkBox);
 
       var vmBox = document.createElement('div');
       vmBox.className = 'pt-folder-box';
@@ -4227,6 +4335,9 @@
         if (threadUiState.selectedVm) {
           threadUiState.selectedFolder = '';
           threadUiState.folderBrowserOpen = false;
+          if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
+            threadUiState.selectedBackend = '';
+          }
         }
         renderMountedThreadSlots(true);
       });
@@ -4293,6 +4404,9 @@
             var cleaned = cleanClientRelFolder(fInput.value);
             if (cleaned) {
               threadUiState.selectedFolder = cleaned;
+              if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
+                threadUiState.selectedBackend = '';
+              }
               renderMountedThreadSlots(true);
             }
           });
@@ -4322,6 +4436,9 @@
             pickCurBtn.textContent = '✓ Use ~/' + threadUiState.folderBrowsePath;
             pickCurBtn.addEventListener('click', function () {
               threadUiState.selectedFolder = threadUiState.folderBrowsePath;
+              if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
+                threadUiState.selectedBackend = '';
+              }
               renderMountedThreadSlots(true);
             });
             dirsRow.appendChild(pickCurBtn);
@@ -4339,6 +4456,9 @@
               dBtn.addEventListener('click', function () {
                 threadUiState.folderBrowsePath = dRel;
                 threadUiState.selectedFolder = dRel;
+                if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
+                  threadUiState.selectedBackend = '';
+                }
                 renderMountedThreadSlots(true);
               });
               dirsRow.appendChild(dBtn);
@@ -4375,6 +4495,7 @@
         .map(function (it) {
           var j = getJobStateForThread(roomId, it.rootId);
           var jVm = j ? formatJobVmInfo(j) : null;
+          var jBk = j ? formatJobBackendInfo(j) : null;
           return (
             it.rootId +
             ':' +
@@ -4387,6 +4508,8 @@
             (j ? normalizedJobUiState(j) : '') +
             ':' +
             (jVm ? jVm.sig : '') +
+            ':' +
+            (jBk ? jBk.id : '') +
             ':' +
             it.title
           );
@@ -4455,6 +4578,7 @@
         var job = getJobStateForThread(roomId, item.rootId);
         var jobUi = job ? normalizedJobUiState(job) : '';
         var jobVm = job ? formatJobVmInfo(job) : null;
+        var jobBk = job ? formatJobBackendInfo(job) : null;
 
         var row = document.createElement('button');
         row.type = 'button';
@@ -4473,6 +4597,7 @@
           item.count > 0 ? replyCountLabel(item.count) : 'No replies yet',
         ];
         if (jobUi) metaBits.push(jobStatusLabel(jobUi));
+        if (jobBk) metaBits.push(jobBk.compact);
         if (jobVm) metaBits.push(jobVm.compact);
         metaBits.push(formatLocalTime(item.latestTs || item.rootTs, settings));
         var meta = document.createElement('span');
@@ -4748,6 +4873,7 @@
           var job = getJobStateForThread(roomId, item.rootId);
           var jobUi = job ? normalizedJobUiState(job) : '';
           var jobVm = job ? formatJobVmInfo(job) : null;
+          var jobBk = job ? formatJobBackendInfo(job) : null;
 
           var btn = document.createElement('button');
           btn.type = 'button';
@@ -4760,6 +4886,7 @@
           btn.title =
             item.title +
             (jobUi ? ' · ' + jobStatusLabel(jobUi) : '') +
+            (jobBk ? ' · ' + jobBk.compact : '') +
             (jobVm ? ' · ' + jobVm.compact : '') +
             (item.count > 0 ? ' · ' + replyCountLabel(item.count) : '') +
             (isUnread ? ' · unread' : '');
@@ -5051,12 +5178,16 @@
             var job = getJobStateForThread(roomId, rootInfo.rootId);
             var jobUi = job ? normalizedJobUiState(job) : '';
             var jobVm = job ? formatJobVmInfo(job) : null;
+            var jobBk = job ? formatJobBackendInfo(job) : null;
             var pillMeta =
               rootInfo.count > 0 && rootInfo.latestTs
                 ? 'Last reply ' + formatLocalTime(rootInfo.latestTs, settings)
                 : '';
             if (jobVm) {
               pillMeta = jobVm.compact + (pillMeta ? ' · ' + pillMeta : '');
+            }
+            if (jobBk) {
+              pillMeta = jobBk.compact + (pillMeta ? ' · ' + pillMeta : '');
             }
             if (jobUi) {
               pillMeta = jobStatusLabel(jobUi) + (pillMeta ? ' · ' + pillMeta : '');

@@ -725,6 +725,7 @@ class PewterWebTests(unittest.TestCase):
         const fakeJobState = {
           swarm_id: 'swm_alpha1',
           project: 'ligand',
+          backend: 'claude-code',
           state: 'running',
           waiting_for_human: true,
           active_agents: 2,
@@ -923,6 +924,7 @@ class PewterWebTests(unittest.TestCase):
             !jobBar ||
             !jobBar.textContent.includes('Waiting for you') ||
             !jobBar.textContent.includes('@ligand:ligand') ||
+            !jobBar.textContent.includes('Claude Code') ||
             !jobBar.textContent.includes('VM live · cx22 · €0.002') ||
             !jobBar.textContent.includes('⎇ ligand/job-alpha1') ||
             !jobBar.textContent.includes('2 of 4 agents · 1.2M / 5M tokens · 0:41 / 4 h')
@@ -1005,8 +1007,27 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_VM_MESSAGE_CONTENT_KEYS', bareVmMsg);
             process.exit(10);
           }
-          // Toggle VM back off to verify standard ~/ folder picker flow still works identically
+          // Toggle VM back off to verify Backend selector (cc / agy / native) and ~/ folder picker flows
           createSlot.querySelector('[data-pt-vm-toggle]').click();
+
+          const agyChoice = createSlot.querySelector('[data-pt-backend-choice="agy"]');
+          if (!agyChoice || agyChoice.disabled) { console.error('BAD_AGY_BACKEND_CHOICE'); process.exit(10); }
+          agyChoice.click();
+          const bareAgyMsg = { msgtype: 'm.text', body: 'inspect thread header', formatted_body: '<p>inspect thread header</p>' };
+          window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareAgyMsg);
+          if (
+            bareAgyMsg.body !== '@ligand:ligand agy inspect thread header' ||
+            !bareAgyMsg.formatted_body.startsWith('@ligand:ligand agy ')
+          ) {
+            console.error('BAD_AGY_AUTO_PREFIX', bareAgyMsg);
+            process.exit(10);
+          }
+          const explicitProjMsg = { msgtype: 'm.text', body: '@ligand:ligand check tests' };
+          window.__pewterSendThreadId(ROOM_ID, 'm.room.message', explicitProjMsg);
+          if (explicitProjMsg.body !== '@ligand:ligand agy check tests') {
+            console.error('BAD_AGY_MENTION_INJECT', explicitProjMsg);
+            process.exit(10);
+          }
 
           const folderToggle = createSlot.querySelector('[data-pt-folder-toggle]');
           if (!folderToggle) { console.error('NO_FOLDER_TOGGLE'); process.exit(10); }
