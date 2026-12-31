@@ -327,9 +327,45 @@ class CLI(Live):
             ("post", "general", "@ligand:ligand both", "--vm", "--folder", "src"),
             ("post", "general", "@ligand:ligand agy clash", "--backend", "cc"),
             ("post", "general", "@ligand:ligand in thread", "--thread", eid, "--vm"),
+            ("rename", "general", "not-an-event", "Title"),
+            ("rename", "general", eid),
+            ("archive", "general", "not-an-event"),
         ):
             with self.assertRaises(SystemExit):
                 self.cli(self.tadm, *bad)
+
+        out = self.cli(self.tadm, "rename", "general", eid, "Clean Thread Name")
+        self.assertIn("renamed", out)
+        meta = self.F.rooms[self.gen]["state"][("net.intentiondense.pewter.thread_meta", eid)]["content"]
+        self.assertEqual(meta["title"], "Clean Thread Name")
+        self.assertIsInstance(meta["updated_at"], int)
+        self.assertNotIn("archived", meta)
+
+        out = self.cli(self.tadm, "archive", "general", eid)
+        self.assertIn("archived", out)
+        meta2 = self.F.rooms[self.gen]["state"][("net.intentiondense.pewter.thread_meta", eid)]["content"]
+        self.assertEqual(meta2["title"], "Clean Thread Name")
+        self.assertIs(meta2["archived"], True)
+        self.assertGreater(meta2["updated_at"], meta["updated_at"])
+        self.assertIsInstance(meta2["updated_at"], int)
+
+        out = self.cli(self.tadm, "rename", "general", eid, "--clear")
+        self.assertIn("cleared", out)
+        meta3 = self.F.rooms[self.gen]["state"][("net.intentiondense.pewter.thread_meta", eid)]["content"]
+        self.assertNotIn("title", meta3)
+        self.assertIs(meta3["archived"], True)
+
+        out = self.cli(self.tadm, "archive", "general", eid, "--unarchive")
+        self.assertIn("unarchived", out)
+        meta4 = self.F.rooms[self.gen]["state"][("net.intentiondense.pewter.thread_meta", eid)]["content"]
+        self.assertNotIn("archived", meta4)
+        self.assertIsInstance(meta4["updated_at"], int)
+
+        nested_md = "````\n!admin appservices register\n```yaml\nid: ligand-jobs\n```\n````"
+        self.assertEqual(
+            pewter.md_to_html(nested_md),
+            "<pre><code>!admin appservices register\n```yaml\nid: ligand-jobs\n```</code></pre>",
+        )
 
     def test_single_file_runs_standalone(self):
         """Copied alone to an empty directory, the CLI still runs (no imports from this repo)."""

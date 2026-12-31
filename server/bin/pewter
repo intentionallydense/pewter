@@ -20,6 +20,9 @@ ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to r
                                             [--backend cc|agy|native] [--model ID] [--pin]
   pewter pin ROOM EVENT [--unpin] [--thread ROOT]  channel pins (m.room.pinned_events), or with --thread a
                                             per-thread list (net.intentiondense.pewter.thread_pins, state_key=ROOT)
+  pewter rename ROOM THREAD [TITLE] [--clear]
+                                            set or clear custom thread title (net.intentiondense.pewter.thread_meta)
+  pewter archive ROOM THREAD [--unarchive]  archive or unarchive a thread (hides it from sidebar & default list)
                                             upload a file (25 MiB max) and post it as an image,
                                             audio, video or file message
   pewter fetch MXC_URI [-o PATH]            download media (authenticated endpoint); default PATH is
@@ -53,6 +56,7 @@ import re
 import socket
 import struct
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -302,7 +306,7 @@ def client() -> Matrix:
 # Everything from the text is HTML-escaped before any tag is added, so the text can't inject
 # markup. Maths follows MSC2191: data-mx-maths="TeX" with the raw TeX as the visible fallback.
 
-FENCE = re.compile(r"^\s*```\s*([\w+-]*)\s*$")
+FENCE = re.compile(r"^\s*(`{3,})\s*([\w+-]*)\s*$")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 UL = re.compile(r"^\s*[-*+]\s+(.*)$")
 OL = re.compile(r"^\s*(\d{1,9})[.)]\s+(.*)$")
@@ -353,10 +357,11 @@ def md_to_html(text) -> str:
         line = lines[i]
         if m := FENCE.match(line):
             flush()
+            ticks, lang = len(m.group(1)), m.group(2)
             j = i + 1
-            while j < len(lines) and not FENCE.match(lines[j]):
+            while j < len(lines) and not ((cm := FENCE.match(lines[j])) and len(cm.group(1)) >= ticks and not cm.group(2)):
                 j += 1
-            cls = f' class="language-{esc(m.group(1))}"' if m.group(1) else ""
+            cls = f' class="language-{esc(lang)}"' if lang else ""
             out.append(f"<pre><code{cls}>" + esc("\n".join(lines[i + 1:j])) + "</code></pre>")
             i = j + 1
             continue
@@ -669,6 +674,8 @@ def main(argv=None, out=None):
     p = sub.add_parser("dm"); p.add_argument("user"); p.add_argument("text"); p.add_argument("--plain", action="store_true")
     p = sub.add_parser("react"); p.add_argument("room"); p.add_argument("event"); p.add_argument("key")
     p = sub.add_parser("pin"); p.add_argument("room"); p.add_argument("event"); p.add_argument("--unpin", action="store_true"); p.add_argument("--thread", metavar="ROOT", help="pin inside this thread (net.intentiondense.pewter.thread_pins, state_key=ROOT), not the channel")
+    p = sub.add_parser("rename"); p.add_argument("room"); p.add_argument("thread"); p.add_argument("title", nargs="?"); p.add_argument("--clear", action="store_true", help="clear custom title and revert to first-message automatic title")
+    p = sub.add_parser("archive"); p.add_argument("room"); p.add_argument("thread"); p.add_argument("--unarchive", action="store_true", help="unarchive the thread back into active view")
     p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--room")
     p = sub.add_parser("set"); p.add_argument("room"); p.add_argument("--wake"); p.add_argument("--follow", choices=("yes", "no"))
     a = ap.parse_args(argv)
@@ -816,6 +823,35 @@ def main(argv=None, out=None):
             if new != cur:
                 mx.call("PUT", f"/rooms/{q(r)}/state/{q(etype)}/{q(skey)}", {"pinned": new})
             print(f"{'unpinned' if a.unpin else 'pinned'} {a.event} ({len(new)} pinned in {'thread' if a.thread else 'room'})", file=out)
+        elif a.cmd == "rename":
+            if not str(a.thread).startswith("$"):
+                sys.exit("pewter: thread must be a Matrix event id starting with '$'")
+            if not a.clear and a.title is None:
+                sys.exit("pewter: pass TITLE or --clear")
+            r = mx.resolve(a.room)
+            cur = mx.state(r, "net.intentiondense.pewter.thread_meta", a.thread) or {}
+            new_title = "" if a.clear else re.sub(r"\s+", " ", clean(text(a.title))).strip()[:160]
+            payload = {"updated_at": max(int(time.time()), int(cur.get("updated_at") or 0) + 1)}
+            if new_title:
+                payload["title"] = new_title
+            if cur.get("archived") is True:
+                payload["archived"] = True
+            mx.call("PUT", f"/rooms/{q(r)}/state/net.intentiondense.pewter.thread_meta/{q(a.thread)}", payload)
+            print(f"renamed {a.thread} -> {new_title!r}" if new_title else f"cleared custom title on {a.thread}", file=out)
+        elif a.cmd == "archive":
+            if not str(a.thread).startswith("$"):
+                sys.exit("pewter: thread must be a Matrix event id starting with '$'")
+            r = mx.resolve(a.room)
+            cur = mx.state(r, "net.intentiondense.pewter.thread_meta", a.thread) or {}
+            arch = not bool(a.unarchive)
+            payload = {"updated_at": max(int(time.time()), int(cur.get("updated_at") or 0) + 1)}
+            cur_title = cur.get("title")
+            if isinstance(cur_title, str) and cur_title.strip():
+                payload["title"] = re.sub(r"\s+", " ", clean(cur_title)).strip()[:160]
+            if arch:
+                payload["archived"] = True
+            mx.call("PUT", f"/rooms/{q(r)}/state/net.intentiondense.pewter.thread_meta/{q(a.thread)}", payload)
+            print(f"{'archived' if arch else 'unarchived'} {a.thread}", file=out)
         elif a.cmd == "react":
             r = mx.resolve(a.room)
             eid = mx.send(r, {"m.relates_to": {"rel_type": "m.annotation", "event_id": a.event, "key": a.key}}, etype="m.reaction")

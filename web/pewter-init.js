@@ -628,7 +628,8 @@
         (method === 'PUT' || method === 'POST') &&
         (url.indexOf('/send/m.room.message/') !== -1 ||
           url.indexOf('/state/m.room.pinned_events') !== -1 ||
-          url.indexOf('/state/net.intentiondense.pewter.thread_pins/') !== -1)
+          url.indexOf('/state/net.intentiondense.pewter.thread_pins/') !== -1 ||
+          url.indexOf('/state/net.intentiondense.pewter.thread_meta/') !== -1)
       ) {
         p.then(function (res) {
           if (res && res.ok) {
@@ -1800,9 +1801,12 @@
     native: [],
   };
   var THREAD_PINS_STATE_TYPE = 'net.intentiondense.pewter.thread_pins';
+  var THREAD_META_STATE_TYPE = 'net.intentiondense.pewter.thread_meta';
   var roomThreadPinIdsCache = new Map(); // roomId -> Map<rootId, Array<eventId>>
   var roomThreadPinsFetched = new Set(); // roomId + '|' + rootId
   var roomThreadPinsInflight = new Map(); // roomId + '|' + rootId -> Promise
+  var roomThreadMetaCache = new Map(); // roomId -> Map<rootId, { title, archived, updated_at }>
+  var roomStateSynced = new Set(); // roomId (one-time /state scan for thread_meta, thread_pins, and #jobs)
   var roomProjectsCache = new Map(); // roomId -> { projects: [...], canPickFolder: bool, loaded: bool }
   var roomDirsCache = new Map(); // roomId + '|' + relPath -> { dirs: [...], error: '' }
   var aliasToRoomId = new Map();
@@ -1817,7 +1821,6 @@
   var roomThreadsCache = new Map(); // roomId -> { items, pinnedSet, pinnedIds, replyToRoot, fetchedAt }
   var roomThreadsInflight = new Map();
   var roomJobsCache = new Map(); // roomId -> Map<rootId, jobContent>
-  var roomJobsStateSynced = new Set(); // roomId (one-time /state scan for unpinned #jobs roots)
   var roomJobsOptimistic = new Map(); // roomId + '|' + rootId -> { patch, expiresAt }
   var roomJobsInflight = new Set();
   var roomJobsActionInflight = new Map(); // roomId + '|' + rootId
@@ -1844,6 +1847,11 @@
     selectedModel: '',
     folderBrowserOpen: false,
     folderBrowsePath: '',
+    renamingRootId: null,
+    renameDraft: '',
+    renameFocusPending: false,
+    metaBusy: false,
+    showArchived: false,
     jobTimerId: null,
     syncScheduled: false,
   };
@@ -1891,7 +1899,7 @@
     st.id = 'pewter-threads-style';
     var BTN =
       '.pewter-thread-toggle,.pewter-thread-add,.pewter-thread-card,.pewter-timeline-pill,' +
-      '.pewter-timeline-chip,.pewter-header-threads-btn,.pt-icon-btn,.pt-trow,.pt-text-btn,' +
+      '.pewter-timeline-chip,.pewter-header-threads-btn,.pt-icon-btn,.pt-trow,.pt-trow-action,.pt-text-btn,' +
       '.pt-job-btn,.pt-starter-chip,.pt-pin-toggle,.pt-pin-unpin';
     st.textContent = [
       'body#appBody{' + ptTokenBlock(2) + '--pt-link:var(--tc-link,#244F7A);' +
@@ -2006,6 +2014,14 @@
       '.pt-head-avatar{width:2rem;height:2rem;border-radius:.5rem;background:var(--pt-sv);color:var(--pt-on-sv);}',
       '.pt-drawer-titles{flex:1;min-width:0;display:flex;flex-direction:column;}',
       '.pt-drawer-title{font-size:1rem;line-height:1.375rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-rename-form{display:flex;align-items:center;gap:.375rem;min-width:0;width:100%;}',
+      '.pt-rename-input{flex:1 1 auto;min-width:0;height:1.75rem;box-sizing:border-box;margin:0;padding:0 .5rem;' +
+        'border:0;border-radius:.375rem;background:var(--pt-bg);color:var(--pt-on-bg);font:inherit;font-size:.875rem;' +
+        'font-weight:600;box-shadow:inset 0 0 0 1px var(--pt-sv-line);outline:none;}',
+      '.pt-rename-input:focus{box-shadow:inset 0 0 0 1px var(--pt-primary),0 0 0 .15rem var(--pt-focus);}',
+      '.pt-archived-pill{display:inline-flex;align-items:center;height:1.0625rem;padding:0 .375rem;border-radius:.25rem;' +
+        'background:var(--pt-sv);color:var(--pt-on-sv);box-shadow:inset 0 0 0 1px var(--pt-sv-line);' +
+        'font-size:.6875rem;line-height:1.0625rem;font-weight:600;}',
       '.pt-drawer-sub{display:flex;align-items:center;gap:.375rem;font-size:.75rem;line-height:1.125rem;opacity:.75;' +
         'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '.pt-drawer-sub:empty{display:none;}',
@@ -2120,9 +2136,16 @@
       /* --- thread list & new-thread starter slots --------------------------- */
       '.pt-slot-body{flex:1;min-height:0;background:var(--pt-surface);color:var(--pt-on-surface);padding:0 0 1rem;}',
       '.pt-note{padding:1rem 1rem 0;font-size:.875rem;line-height:1.25rem;opacity:.75;}',
+      '.pt-list-filters{display:flex;align-items:center;gap:.375rem;padding:.625rem 1rem .25rem;}',
+      '.pt-trow-wrap{display:flex;align-items:center;gap:.25rem;margin:0 .5rem;}',
+      '.pt-trow-wrap:first-child{margin-top:.5rem;}',
       '.pt-trow{display:flex;align-items:center;gap:.75rem;width:calc(100% - 1rem);margin:0 .5rem;' +
         'padding:.5rem .75rem .5rem .5rem;border-radius:.5rem;transition:background-color .12s ease;}',
+      '.pt-trow-wrap .pt-trow{flex:1;min-width:0;width:auto;margin:0;}',
+      '.pt-trow-action{flex:none;opacity:.55;}',
+      '.pt-trow-wrap:hover .pt-trow-action,.pt-trow-action:focus-visible{opacity:1;}',
       '.pt-trow:first-child{margin-top:.5rem;}',
+      '.pt-trow-wrap .pt-trow:first-child{margin-top:0;}',
       '.pt-trow:hover,.pt-trow:focus-visible{background:var(--pt-surface-hover);}',
       '.pt-trow:active{background:var(--pt-surface-active);}',
       '.pt-trow-main{flex:1;min-width:0;display:flex;flex-direction:column;}',
@@ -2217,6 +2240,12 @@
     '<path fill-rule="evenodd" clip-rule="evenodd" d="M12.9686 15.6758L14.2607 11.1536L17.7175 7.69678L16.3033 6.28257L12.8465 9.73939L8.32428 11.0315L12.9686 15.6758ZM20.8995 8.75744L19.8389 9.8181L18.7782 8.75744L15.5962 11.9394L14.182 16.8892L14.8891 17.5963L13.8284 18.6569L10.1161 14.9446L4.45928 20.6015L3.39862 19.5408L9.05547 13.884L5.34316 10.1717L6.40382 9.11099L7.11093 9.8181L12.0607 8.40389L15.2427 5.22191L14.182 4.16125L15.2427 3.10059L20.8995 8.75744Z" fill="currentColor"/>';
   var ICON_PIN_FILLED =
     '<path d="M9.05547 13.884L5.34316 10.1717L6.40382 9.11099L7.11093 9.8181L12.0607 8.40389L15.2427 5.22191L14.182 4.16125L15.2427 3.10059L20.8995 8.75744L19.8389 9.8181L18.7782 8.75744L15.5962 11.9394L14.182 16.8892L14.8891 17.5963L13.8284 18.6569L10.1161 14.9446L4.45928 20.6015L3.39862 19.5408L9.05547 13.884Z" fill="currentColor"/>';
+  var ICON_EDIT =
+    '<path d="M16.2929 3.29289C16.6834 2.90237 17.3166 2.90237 17.7071 3.29289L20.7071 6.29289C21.0976 6.68342 21.0976 7.31658 20.7071 7.70711L9.41421 19H5V14.5858L16.2929 3.29289ZM17 5.41421L6.5 15.9142V17.5H8.08579L18.5858 7L17 5.41421Z" fill="currentColor"/>';
+  var ICON_ARCHIVE =
+    '<path fill-rule="evenodd" clip-rule="evenodd" d="M3 4H21V8.5H19.5V19C19.5 20.1046 18.6046 21 17.5 21H6.5C5.39543 21 4.5 20.1046 4.5 19V8.5H3V4ZM4.5 5.5V7H19.5V5.5H4.5ZM6 8.5V19C6 19.2761 6.22386 19.5 6.5 19.5H17.5C17.7761 19.5 18 19.2761 18 19V8.5H6ZM9.5 11.5H14.5V13H9.5V11.5Z" fill="currentColor"/>';
+  var ICON_UNARCHIVE =
+    '<path fill-rule="evenodd" clip-rule="evenodd" d="M3 4H21V8.5H19.5V19C19.5 20.1046 18.6046 21 17.5 21H6.5C5.39543 21 4.5 20.1046 4.5 19V8.5H3V4ZM4.5 5.5V7H19.5V5.5H4.5ZM6 8.5V19C6 19.2761 6.22386 19.5 6.5 19.5H17.5C17.7761 19.5 18 19.2761 18 19V8.5H6ZM12 10.2929L15.3536 13.6464L14.2929 14.7071L12.75 13.1642V17H11.25V13.1642L9.70711 14.7071L8.64645 13.6464L12 10.2929Z" fill="currentColor"/>';
   var ICON_CROSS =
     '<path d="M7.58056 6.51993L6.5199 7.58059L10.9393 12L6.5199 16.4194L7.58056 17.4801L12 13.0607L16.4194 17.4801L17.4801 16.4194L13.0606 12L17.4801 7.58059L16.4194 6.51993L12 10.9393L7.58056 6.51993Z" fill="currentColor"/>';
   var ICON_PLUS = '<path d="M13 5H11V11H5V13H11V19H13V13H19V11H13V5Z" fill="currentColor"/>';
@@ -2278,6 +2307,155 @@
       cur.name = name;
     }
     roomIdToMeta.set(roomId, cur);
+  }
+
+  function normalizeThreadMeta(content) {
+    if (!content || typeof content !== 'object') return null;
+    var title =
+      typeof content.title === 'string'
+        ? content.title.replace(/\s+/g, ' ').trim().slice(0, 160)
+        : '';
+    var archived = content.archived === true;
+    var updatedAt =
+      typeof content.updated_at === 'number' && isFinite(content.updated_at)
+        ? Math.floor(content.updated_at)
+        : 0;
+    if (!title && !archived && !updatedAt) return null;
+    return { title: title, archived: archived, updated_at: updatedAt };
+  }
+
+  function rememberThreadMeta(roomId, rootId, content) {
+    if (!roomId || !rootId || rootId.charAt(0) !== '$') return;
+    var m = roomThreadMetaCache.get(roomId);
+    if (!m) {
+      m = new Map();
+      roomThreadMetaCache.set(roomId, m);
+    }
+    var norm = normalizeThreadMeta(content);
+    if (norm) {
+      m.set(rootId, norm);
+    } else {
+      m.delete(rootId);
+    }
+  }
+
+  function getThreadMeta(roomId, rootId) {
+    if (!roomId || !rootId) return null;
+    var rm = roomThreadMetaCache.get(roomId);
+    var cachedMeta = (rm && rm.get(rootId)) || null;
+    var sdkMeta = null;
+    var cli = window.__pewterMatrixClient;
+    var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
+    if (room && room.currentState && typeof room.currentState.getStateEvents === 'function') {
+      var stEv = room.currentState.getStateEvents(THREAD_META_STATE_TYPE, rootId);
+      var stContent =
+        stEv && (typeof stEv.getContent === 'function' ? stEv.getContent() : stEv.content);
+      sdkMeta = normalizeThreadMeta(stContent);
+    }
+    if (cachedMeta && sdkMeta) {
+      return Number(cachedMeta.updated_at || 0) >= Number(sdkMeta.updated_at || 0)
+        ? cachedMeta
+        : sdkMeta;
+    }
+    return cachedMeta || sdkMeta || null;
+  }
+
+  function knownThreadMetaRootIds(roomId) {
+    if (!roomId) return [];
+    var ids = [];
+    var seen = new Set();
+    var rm = roomThreadMetaCache.get(roomId);
+    if (rm) {
+      rm.forEach(function (val, key) {
+        if (val && (val.title || val.archived) && !seen.has(key)) {
+          seen.add(key);
+          ids.push(key);
+        }
+      });
+    }
+    var cli = window.__pewterMatrixClient;
+    var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
+    if (room && room.currentState && typeof room.currentState.getStateEvents === 'function') {
+      var stList = room.currentState.getStateEvents(THREAD_META_STATE_TYPE);
+      if (Array.isArray(stList)) {
+        for (var i = 0; i < stList.length; i += 1) {
+          var stEv = stList[i];
+          var sk = stEv && (typeof stEv.getStateKey === 'function' ? stEv.getStateKey() : stEv.state_key);
+          var norm = normalizeThreadMeta(
+            stEv && (typeof stEv.getContent === 'function' ? stEv.getContent() : stEv.content)
+          );
+          if (typeof sk === 'string' && sk.charAt(0) === '$' && norm && (norm.title || norm.archived) && !seen.has(sk)) {
+            seen.add(sk);
+            ids.push(sk);
+          }
+        }
+      }
+    }
+    return ids;
+  }
+
+  function putThreadMeta(roomId, rootId, patch) {
+    if (!roomId || !rootId || rootId.charAt(0) !== '$') {
+      return Promise.reject(new Error('Missing thread root id'));
+    }
+    var cur = getThreadMeta(roomId, rootId) || { title: '', archived: false, updated_at: 0 };
+    var nextTitle =
+      patch && Object.prototype.hasOwnProperty.call(patch, 'title')
+        ? String(patch.title || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+        : cur.title;
+    var nextArchived =
+      patch && Object.prototype.hasOwnProperty.call(patch, 'archived')
+        ? Boolean(patch.archived)
+        : Boolean(cur.archived);
+    var nowSec = Math.floor(Date.now() / 1000);
+    var nextUpdated = Math.max(nowSec, Math.floor(Number(cur.updated_at || 0)) + 1);
+    // Matrix canonical JSON strictly forbids floats: integers, booleans, and strings only.
+    var payload = { updated_at: nextUpdated };
+    if (nextTitle) payload.title = nextTitle;
+    if (nextArchived) payload.archived = true;
+    rememberThreadMeta(roomId, rootId, payload);
+    var rec = roomThreadsCache.get(roomId);
+    if (rec && Array.isArray(rec.items)) {
+      for (var i = 0; i < rec.items.length; i += 1) {
+        if (rec.items[i].rootId === rootId) {
+          var autoT = rec.items[i].autoTitle || extractThreadTitle(rec.items[i].rootEvent);
+          rec.items[i].customTitle = nextTitle;
+          rec.items[i].title = nextTitle || autoT;
+          rec.items[i].archived = nextArchived;
+          break;
+        }
+      }
+    }
+    threadUiState.metaBusy = true;
+    renderMountedThreadSlots(true);
+    scheduleThreadsUiSync();
+    return mxFetchJson(
+      '/_matrix/client/v3/rooms/' +
+        encodeURIComponent(roomId) +
+        '/state/' +
+        encodeURIComponent(THREAD_META_STATE_TYPE) +
+        '/' +
+        encodeURIComponent(rootId),
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    )
+      .then(function () {
+        threadUiState.metaBusy = false;
+        threadUiState.error = '';
+        invalidateRoomThreads(roomId, true);
+      })
+      .catch(function (err) {
+        threadUiState.metaBusy = false;
+        threadUiState.error =
+          err && err.status === 403
+            ? 'Moderator permission required to rename or archive threads.'
+            : (err && err.message) || 'Could not update thread metadata.';
+        renderMountedThreadSlots(true);
+        throw err;
+      });
   }
 
   function rememberJobState(roomId, rootId, content) {
@@ -2835,19 +3013,23 @@
       return { pinned: [] };
     });
 
-    var jobsStateP =
-      !roomJobsStateSynced.has(roomId) && isJobsRoom(roomId)
+    var roomStateP =
+      !roomStateSynced.has(roomId)
         ? mxFetchJson('/_matrix/client/v3/rooms/' + encodeURIComponent(roomId) + '/state')
             .then(function (arr) {
               if (Array.isArray(arr)) {
-                roomJobsStateSynced.add(roomId);
+                roomStateSynced.add(roomId);
                 for (var sIdx = 0; sIdx < arr.length; sIdx += 1) {
                   var sev = arr[sIdx];
-                  if (
-                    sev &&
+                  if (!sev || typeof sev.state_key !== 'string' || sev.state_key.charAt(0) !== '$') {
+                    continue;
+                  }
+                  if (sev.type === THREAD_META_STATE_TYPE) {
+                    rememberThreadMeta(roomId, sev.state_key, sev.content || null);
+                  } else if (sev.type === THREAD_PINS_STATE_TYPE) {
+                    rememberThreadPinIds(roomId, sev.state_key, sev.content || null);
+                  } else if (
                     sev.type === JOB_STATE_TYPE &&
-                    typeof sev.state_key === 'string' &&
-                    sev.state_key.charAt(0) === '$' &&
                     (!sev.sender || isLigandMemberId(sev.sender))
                   ) {
                     rememberJobState(roomId, sev.state_key, sev.content || null);
@@ -2861,7 +3043,7 @@
             })
         : Promise.resolve(null);
 
-    var p = Promise.all([threadsP, pinsP, jobsStateP])
+    var p = Promise.all([threadsP, pinsP, roomStateP])
       .then(function (pair) {
         var chunk = Array.isArray(pair[0] && pair[0].chunk) ? pair[0].chunk : [];
         var pinnedIds = Array.isArray(pair[1] && pair[1].pinned)
@@ -2885,6 +3067,12 @@
         for (var kIdx = 0; kIdx < jobRootIds.length; kIdx += 1) {
           if (extraRootIds.indexOf(jobRootIds[kIdx]) === -1) {
             extraRootIds.push(jobRootIds[kIdx]);
+          }
+        }
+        var metaRootIds = knownThreadMetaRootIds(roomId);
+        for (var mIdx = 0; mIdx < metaRootIds.length; mIdx += 1) {
+          if (extraRootIds.indexOf(metaRootIds[mIdx]) === -1) {
+            extraRootIds.push(metaRootIds[mIdx]);
           }
         }
         var missingPins = extraRootIds.filter(function (eid) {
@@ -2954,10 +3142,16 @@
             if (seedInitialSeen && latestTs > 0) {
               seenMap[eid] = latestTs;
             }
+            var tMeta = getThreadMeta(roomId, eid);
+            var autoTitle = extractThreadTitle(rootEv);
+            var customTitle = (tMeta && tMeta.title) || '';
             items.push({
               rootId: eid,
               roomId: roomId,
-              title: extractThreadTitle(rootEv),
+              title: customTitle || autoTitle,
+              autoTitle: autoTitle,
+              customTitle: customTitle,
+              archived: Boolean(tMeta && tMeta.archived),
               count: count,
               hasJob: Boolean(jobSt),
               pinned: pinnedSet.has(eid),
@@ -3053,6 +3247,13 @@
         ) {
           rememberMember(rid, ev.state_key, ev.content.displayname || '', ev.content.avatar_url || null);
         } else if (ev.type === 'm.room.pinned_events') {
+          roomDirty = true;
+        } else if (
+          ev.type === THREAD_META_STATE_TYPE &&
+          typeof ev.state_key === 'string' &&
+          ev.state_key.charAt(0) === '$'
+        ) {
+          rememberThreadMeta(rid, ev.state_key, ev.content || null);
           roomDirty = true;
         } else if (
           ev.type === THREAD_PINS_STATE_TYPE &&
@@ -4435,13 +4636,13 @@
   /* ---- Render React-owned `[data-pewter-{topbar,create,list}-slot]` -------- */
 
   function activeThreadTitleAndCount(roomId, rootId) {
-    var title = '';
+    var autoTitle = '';
     var count = 0;
     var cli = window.__pewterMatrixClient;
     var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
     var th = room && typeof room.getThread === 'function' ? room.getThread(rootId) : null;
     if (th) {
-      if (th.rootEvent) title = extractThreadTitle(th.rootEvent);
+      if (th.rootEvent) autoTitle = extractThreadTitle(th.rootEvent);
       if (typeof th.length === 'number') count = Math.max(0, th.length);
       else if (typeof th.replyCount === 'number') count = Math.max(0, th.replyCount);
     }
@@ -4449,16 +4650,26 @@
     if (rec && rec.items) {
       for (var i = 0; i < rec.items.length; i += 1) {
         if (rec.items[i].rootId === rootId) {
-          if (!title) title = rec.items[i].title;
+          if (!autoTitle) autoTitle = rec.items[i].autoTitle || rec.items[i].title;
           count = Math.max(count, rec.items[i].count || 0);
           break;
         }
       }
     }
-    if (!title && threadUiState.rootEvent) {
-      title = extractThreadTitle(threadUiState.rootEvent);
+    if (!autoTitle && threadUiState.rootEvent) {
+      autoTitle = extractThreadTitle(threadUiState.rootEvent);
     }
-    return { title: title || 'Thread', count: count };
+    var tMeta = getThreadMeta(roomId, rootId);
+    var customTitle = (tMeta && tMeta.title) || '';
+    var archived = Boolean(tMeta && tMeta.archived);
+    var resolvedAuto = autoTitle || 'Thread';
+    return {
+      title: customTitle || resolvedAuto,
+      autoTitle: resolvedAuto,
+      customTitle: customTitle,
+      archived: archived,
+      count: count,
+    };
   }
 
   function renderSubtitleBreadcrumb(subEl, roomLabel, tailText) {
@@ -4904,7 +5115,11 @@
           return (pev.event_id || '') + ':' + livePinnedEventBody(roomId, pev).length;
         })
         .join(',') + (pinCollapsed ? '|c1' : '|c0');
-    var tc = mode === 'thread' ? activeThreadTitleAndCount(roomId, rootId) : { title: '', count: 0 };
+    var tc =
+      mode === 'thread'
+        ? activeThreadTitleAndCount(roomId, rootId)
+        : { title: '', autoTitle: '', customTitle: '', archived: false, count: 0 };
+    var isRenaming = !!(mode === 'thread' && rootId && threadUiState.renamingRootId === rootId);
     var job = mode === 'thread' ? getJobStateForThread(roomId, rootId) : null;
     if (job) loadJobsProjectsForRoom(roomId);
     var topProjRec = roomProjectsCache.get(roomId);
@@ -4912,7 +5127,13 @@
     var jobUi = job ? normalizedJobUiState(job) : '';
     var jobMetrics = job ? formatJobMetricsSummary(job, jobUi) : '';
     var errMsg = threadUiState.error || threadUiState.jobError || '';
-    var listTotal = rec && rec.items ? rec.items.length : 0;
+    var allItems = (rec && rec.items) || [];
+    var listActiveTotal = 0;
+    var listArchivedTotal = 0;
+    for (var li = 0; li < allItems.length; li += 1) {
+      if (allItems[li].archived) listArchivedTotal += 1;
+      else listActiveTotal += 1;
+    }
     var busyJob = job ? roomJobsInflight.has(roomId + '|' + rootId) : false;
 
     var jobFolder = job ? String(job.cwd || job.folder || job.path || '') : '';
@@ -4932,10 +5153,15 @@
       rootId,
       roomLabel,
       isPinned ? 'p1' : 'p0',
+      tc.archived ? 'ar1' : 'ar0',
+      isRenaming ? 'rn1' : 'rn0',
+      threadUiState.metaBusy ? 'mb1' : 'mb0',
       pinSig,
       tc.title,
+      tc.customTitle,
       tc.count,
-      listTotal,
+      listActiveTotal,
+      listArchivedTotal,
       jobUi,
       jobMetrics,
       jobCrewSig,
@@ -4950,6 +5176,11 @@
     ].join('|');
     if (!force && threadUiState.topbarSig === sig && slotEl.children.length > 0) return;
     threadUiState.topbarSig = sig;
+    var hadRenameFocus = !!(
+      document.activeElement &&
+      document.activeElement.getAttribute &&
+      document.activeElement.getAttribute('data-pt-rename-input') === '1'
+    );
 
     ensureThreadStyles();
     var wrap = document.createElement('div');
@@ -4992,22 +5223,144 @@
     var subEl = document.createElement('span');
     subEl.className = 'pt-drawer-sub';
     subEl.setAttribute('data-pt-sub', '1');
+    var renameInputEl = null;
+
+    var beginRename = function () {
+      if (mode !== 'thread' || !rootId) return;
+      threadUiState.renamingRootId = rootId;
+      threadUiState.renameDraft = tc.customTitle || tc.title;
+      threadUiState.renameFocusPending = true;
+      renderMountedThreadSlots(true);
+    };
 
     if (mode === 'list') {
       titleEl.textContent = 'Threads';
-      renderSubtitleBreadcrumb(
-        subEl,
-        roomLabel,
-        listTotal > 0 ? (listTotal === 1 ? '1 thread' : listTotal + ' threads') : ''
-      );
+      var listSummary =
+        listActiveTotal > 0 || listArchivedTotal > 0
+          ? (listActiveTotal === 1 ? '1 active' : listActiveTotal + ' active') +
+            (listArchivedTotal > 0 ? ' · ' + listArchivedTotal + ' archived' : '')
+          : '';
+      if (listArchivedTotal === 0 && listActiveTotal > 0) {
+        listSummary = listActiveTotal === 1 ? '1 thread' : listActiveTotal + ' threads';
+      }
+      renderSubtitleBreadcrumb(subEl, roomLabel, listSummary);
+      titles.appendChild(titleEl);
     } else if (mode === 'create') {
       titleEl.textContent = isJobsRoom(roomId) ? 'New job thread' : 'New thread';
       renderSubtitleBreadcrumb(subEl, roomLabel, '');
+      titles.appendChild(titleEl);
+    } else if (isRenaming) {
+      var rForm = document.createElement('form');
+      rForm.className = 'pt-rename-form';
+      rForm.setAttribute('data-pt-rename-form', '1');
+      var rInput = document.createElement('input');
+      rInput.type = 'text';
+      rInput.className = 'pt-rename-input';
+      rInput.setAttribute('data-pt-rename-input', '1');
+      rInput.setAttribute('maxlength', '160');
+      rInput.setAttribute('aria-label', 'Thread title');
+      rInput.placeholder = tc.autoTitle || 'Thread title';
+      rInput.value = threadUiState.renameDraft;
+      rInput.disabled = !!threadUiState.metaBusy;
+      renameInputEl = rInput;
+
+      var commitRename = function (nextVal) {
+        var cleaned = String(nextVal || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+        if (!tc.customTitle && cleaned === tc.autoTitle) cleaned = '';
+        threadUiState.renamingRootId = null;
+        threadUiState.renameDraft = '';
+        threadUiState.renameFocusPending = false;
+        if (cleaned === (tc.customTitle || '')) {
+          renderMountedThreadSlots(true);
+          return;
+        }
+        putThreadMeta(roomId, rootId, { title: cleaned }).catch(function () {});
+      };
+      var cancelRename = function () {
+        threadUiState.renamingRootId = null;
+        threadUiState.renameDraft = '';
+        threadUiState.renameFocusPending = false;
+        renderMountedThreadSlots(true);
+      };
+
+      rInput.addEventListener('input', function () {
+        threadUiState.renameDraft = rInput.value;
+      });
+      rInput.addEventListener('keydown', function (ev) {
+        if (!ev) return;
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelRename();
+        } else if (ev.key === 'Enter') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          commitRename(rInput.value);
+        }
+      });
+      rForm.addEventListener('submit', function (ev) {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        commitRename(rInput.value);
+      });
+
+      var rSave = document.createElement('button');
+      rSave.type = 'submit';
+      rSave.className = 'pt-job-btn';
+      rSave.setAttribute('data-pt-rename-save', '1');
+      rSave.disabled = !!threadUiState.metaBusy;
+      rSave.textContent = 'Save';
+
+      rForm.appendChild(rInput);
+      rForm.appendChild(rSave);
+      if (tc.customTitle) {
+        var rReset = document.createElement('button');
+        rReset.type = 'button';
+        rReset.className = 'pt-job-btn';
+        rReset.setAttribute('data-pt-rename-reset', '1');
+        rReset.disabled = !!threadUiState.metaBusy;
+        rReset.title = 'Restore automatic title from first message';
+        rReset.textContent = 'Reset';
+        rReset.addEventListener('click', function () {
+          commitRename('');
+        });
+        rForm.appendChild(rReset);
+      }
+      var rCancel = document.createElement('button');
+      rCancel.type = 'button';
+      rCancel.className = 'pt-job-btn';
+      rCancel.setAttribute('data-pt-rename-cancel', '1');
+      rCancel.disabled = !!threadUiState.metaBusy;
+      rCancel.textContent = 'Cancel';
+      rCancel.addEventListener('click', function () {
+        cancelRename();
+      });
+      rForm.appendChild(rCancel);
+      titles.appendChild(rForm);
+      renderSubtitleBreadcrumb(
+        subEl,
+        roomLabel,
+        (tc.archived ? 'Archived · ' : '') + replyCountLabel(tc.count)
+      );
     } else {
       titleEl.textContent = tc.title;
-      renderSubtitleBreadcrumb(subEl, roomLabel, replyCountLabel(tc.count));
+      titleEl.title = 'Double-click to rename thread';
+      titleEl.addEventListener('dblclick', function () {
+        beginRename();
+      });
+      titles.appendChild(titleEl);
+      renderSubtitleBreadcrumb(
+        subEl,
+        roomLabel,
+        (tc.archived ? 'Archived · ' : '') + replyCountLabel(tc.count)
+      );
+      if (tc.archived) {
+        var archPill = document.createElement('span');
+        archPill.className = 'pt-archived-pill';
+        archPill.setAttribute('data-pt-archived-badge', '1');
+        archPill.textContent = 'Archived';
+        subEl.appendChild(archPill);
+      }
     }
-    titles.appendChild(titleEl);
     titles.appendChild(subEl);
     head.appendChild(titles);
 
@@ -5043,6 +5396,26 @@
     }
 
     if (mode === 'thread') {
+      var renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'pt-icon-btn';
+      renameBtn.setAttribute('data-pt-rename', '1');
+      renameBtn.setAttribute('aria-pressed', isRenaming ? 'true' : 'false');
+      renameBtn.title = 'Rename thread';
+      renameBtn.setAttribute('aria-label', 'Rename thread');
+      renameBtn.innerHTML = ptIcon(ICON_EDIT, '');
+      renameBtn.addEventListener('click', function () {
+        if (threadUiState.renamingRootId === rootId) {
+          threadUiState.renamingRootId = null;
+          threadUiState.renameDraft = '';
+          threadUiState.renameFocusPending = false;
+          renderMountedThreadSlots(true);
+        } else {
+          beginRename();
+        }
+      });
+      actions.appendChild(renameBtn);
+
       var pinBtn = document.createElement('button');
       pinBtn.type = 'button';
       pinBtn.className = 'pt-icon-btn';
@@ -5055,6 +5428,31 @@
         toggleActiveThreadPin();
       });
       actions.appendChild(pinBtn);
+
+      var archiveBtn = document.createElement('button');
+      archiveBtn.type = 'button';
+      archiveBtn.className = 'pt-icon-btn';
+      archiveBtn.setAttribute('data-pt-archive', '1');
+      archiveBtn.setAttribute('aria-pressed', tc.archived ? 'true' : 'false');
+      archiveBtn.title = tc.archived ? 'Unarchive thread' : 'Archive thread';
+      archiveBtn.setAttribute('aria-label', archiveBtn.title);
+      archiveBtn.innerHTML = ptIcon(tc.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, '');
+      archiveBtn.addEventListener('click', function () {
+        var nextArch = !tc.archived;
+        var returnToList = nextArch && threadUiState.fromList;
+        putThreadMeta(roomId, rootId, { archived: nextArch })
+          .then(function () {
+            if (nextArch) {
+              if (returnToList) {
+                openThreadListDrawer(roomId);
+              } else if (threadUiState.open && threadUiState.rootId === rootId) {
+                closeThreadDrawer();
+              }
+            }
+          })
+          .catch(function () {});
+      });
+      actions.appendChild(archiveBtn);
     }
 
     var closeBtn = document.createElement('button');
@@ -5088,6 +5486,12 @@
 
     slotEl.innerHTML = '';
     slotEl.appendChild(wrap);
+    if (isRenaming && renameInputEl && (threadUiState.renameFocusPending || hadRenameFocus)) {
+      var selectAll = threadUiState.renameFocusPending;
+      threadUiState.renameFocusPending = false;
+      if (typeof renameInputEl.focus === 'function') renameInputEl.focus();
+      if (selectAll && typeof renameInputEl.select === 'function') renameInputEl.select();
+    }
   }
 
   function renderCreateSlot(slotEl, roomId) {
@@ -5533,6 +5937,8 @@
     var seenMap = loadSeenMap();
     return (
       roomId +
+      '|arch=' +
+      (threadUiState.showArchived ? '1' : '0') +
       '|' +
       items
         .map(function (it) {
@@ -5541,6 +5947,8 @@
           var jBk = j ? formatJobBackendInfo(j) : null;
           return (
             it.rootId +
+            ':' +
+            (it.archived ? 'a' : 'v') +
             ':' +
             it.count +
             ':' +
@@ -5591,6 +5999,13 @@
       return;
     }
 
+    var activeItems = [];
+    var archivedItems = [];
+    for (var ai = 0; ai < items.length; ai += 1) {
+      if (items[ai].archived) archivedItems.push(items[ai]);
+      else activeItems.push(items[ai]);
+    }
+
     if (items.length === 0) {
       var empty = document.createElement('div');
       empty.className = 'pt-empty';
@@ -5611,7 +6026,70 @@
       return;
     }
 
-    for (var i = 0; i < items.length; i += 1) {
+    if (archivedItems.length > 0 || threadUiState.showArchived) {
+      var filters = document.createElement('div');
+      filters.className = 'pt-list-filters';
+      filters.setAttribute('data-pt-list-filters', '1');
+
+      var actChip = document.createElement('button');
+      actChip.type = 'button';
+      actChip.className = 'pt-starter-chip';
+      actChip.setAttribute('data-pt-filter', 'active');
+      actChip.setAttribute('aria-pressed', threadUiState.showArchived ? 'false' : 'true');
+      actChip.textContent = 'Active (' + activeItems.length + ')';
+      actChip.addEventListener('click', function () {
+        if (threadUiState.showArchived) {
+          threadUiState.showArchived = false;
+          renderMountedThreadSlots(true);
+        }
+      });
+
+      var archChip = document.createElement('button');
+      archChip.type = 'button';
+      archChip.className = 'pt-starter-chip';
+      archChip.setAttribute('data-pt-filter', 'archived');
+      archChip.setAttribute('aria-pressed', threadUiState.showArchived ? 'true' : 'false');
+      archChip.textContent = 'Archived (' + archivedItems.length + ')';
+      archChip.addEventListener('click', function () {
+        if (!threadUiState.showArchived) {
+          threadUiState.showArchived = true;
+          renderMountedThreadSlots(true);
+        }
+      });
+
+      filters.appendChild(actChip);
+      filters.appendChild(archChip);
+      listEl.appendChild(filters);
+    }
+
+    var shownItems = threadUiState.showArchived ? archivedItems : activeItems;
+    if (shownItems.length === 0) {
+      var noneCard = document.createElement('div');
+      noneCard.className = 'pt-empty';
+      if (threadUiState.showArchived) {
+        noneCard.innerHTML =
+          '<span class="pt-empty-title">No archived threads</span>' +
+          '<span>Archived threads stay searchable and tucked out of the room sidebar until unarchived.</span>';
+      } else {
+        noneCard.innerHTML =
+          '<span class="pt-empty-title">All threads are archived</span>' +
+          '<span>Switch to Archived above to view or unarchive an older thread, or start a new one.</span>';
+        var newFromEmpty = document.createElement('button');
+        newFromEmpty.type = 'button';
+        newFromEmpty.className = 'pt-text-btn';
+        newFromEmpty.textContent = isJobsRoom(roomId) ? 'New job thread' : 'New thread';
+        newFromEmpty.addEventListener('click', function () {
+          openNewThreadCreator(roomId, null, true);
+        });
+        noneCard.appendChild(newFromEmpty);
+      }
+      listEl.appendChild(noneCard);
+      slotEl.innerHTML = '';
+      slotEl.appendChild(listEl);
+      return;
+    }
+
+    for (var i = 0; i < shownItems.length; i += 1) {
       (function (item) {
         var rootSender = (item.rootEvent && item.rootEvent.sender) || '';
         var isUnread =
@@ -5623,10 +6101,14 @@
         var jobVm = job ? formatJobVmInfo(job) : null;
         var jobBk = job ? formatJobBackendInfo(job) : null;
 
+        var rowWrap = document.createElement('div');
+        rowWrap.className = 'pt-trow-wrap';
+
         var row = document.createElement('button');
         row.type = 'button';
         row.className = 'pt-trow';
         row.setAttribute('data-pt-thread', item.rootId);
+        if (item.archived) row.setAttribute('data-archived', '1');
         if (isUnread) row.setAttribute('data-unread', '1');
         row.appendChild(buildUserAvatarDom(roomId, rootSender));
 
@@ -5672,8 +6154,23 @@
         row.addEventListener('click', function () {
           openThreadDrawer(roomId, item.rootId, null, true);
         });
-        listEl.appendChild(row);
-      })(items[i]);
+
+        var rowArchBtn = document.createElement('button');
+        rowArchBtn.type = 'button';
+        rowArchBtn.className = 'pt-icon-btn pt-trow-action';
+        rowArchBtn.setAttribute('data-pt-row-archive', item.rootId);
+        rowArchBtn.title = item.archived ? 'Unarchive thread' : 'Archive thread';
+        rowArchBtn.setAttribute('aria-label', rowArchBtn.title);
+        rowArchBtn.innerHTML = ptIcon(item.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, 'pt-ico-100');
+        rowArchBtn.addEventListener('click', function (ev) {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          putThreadMeta(roomId, item.rootId, { archived: !item.archived }).catch(function () {});
+        });
+
+        rowWrap.appendChild(row);
+        rowWrap.appendChild(rowArchBtn);
+        listEl.appendChild(rowWrap);
+      })(shownItems[i]);
     }
     slotEl.innerHTML = '';
     slotEl.appendChild(listEl);
@@ -5727,6 +6224,11 @@
         }
       }
     }
+    if (threadUiState.rootId !== rootId) {
+      threadUiState.renamingRootId = null;
+      threadUiState.renameDraft = '';
+      threadUiState.renameFocusPending = false;
+    }
     threadUiState.open = true;
     threadUiState.openedAt = Date.now();
     threadUiState.mode = 'thread';
@@ -5759,6 +6261,9 @@
   function openNewThreadCreator(roomId, sidebarAnchor, viaList) {
     if (!roomId) return;
     navigateSidebarToRoomIfNeeded(roomId, sidebarAnchor);
+    threadUiState.renamingRootId = null;
+    threadUiState.renameDraft = '';
+    threadUiState.renameFocusPending = false;
     threadUiState.open = true;
     threadUiState.openedAt = Date.now();
     threadUiState.mode = 'create';
@@ -5775,6 +6280,12 @@
 
   function openThreadListDrawer(roomId) {
     if (!roomId) return;
+    if (threadUiState.roomId !== roomId) {
+      threadUiState.showArchived = false;
+    }
+    threadUiState.renamingRootId = null;
+    threadUiState.renameDraft = '';
+    threadUiState.renameFocusPending = false;
     threadUiState.open = true;
     threadUiState.openedAt = Date.now();
     threadUiState.mode = 'list';
@@ -5799,6 +6310,10 @@
     threadUiState.fromList = false;
     threadUiState.rootId = null;
     threadUiState.rootEvent = null;
+    threadUiState.renamingRootId = null;
+    threadUiState.renameDraft = '';
+    threadUiState.renameFocusPending = false;
+    threadUiState.showArchived = false;
     threadUiState.error = '';
     threadUiState.jobError = '';
     if (wasOpen) {
@@ -5856,7 +6371,9 @@
   // Structure contract (web/test_web.py): tree.children = [head, .pewter-thread-cards],
   // and every .pewter-thread-card's first child is its title span.
   function buildSidebarThreadTreeDom(roomId, record, roomAnchor) {
-    var items = (record && record.items) || [];
+    var items = ((record && record.items) || []).filter(function (it) {
+      return !it.archived;
+    });
     var collapsed = isRoomThreadsCollapsed(roomId);
     var seenMap = loadSeenMap();
     var me = detectStoredUserId();
@@ -6017,7 +6534,9 @@
               return;
             }
             var curTree = qa.querySelector(':scope > .pewter-thread-tree');
-            var items = (rec && rec.items) || [];
+            var items = ((rec && rec.items) || []).filter(function (it) {
+              return !it.archived;
+            });
             if (items.length === 0) {
               if (curTree) curTree.remove();
               return;
@@ -6234,12 +6753,14 @@
         if (currentActiveRoomKey() !== roomKey) return;
         var items = (rec && rec.items) || [];
         var byRoot = new Map();
+        var activeCount = 0;
         for (var i = 0; i < items.length; i += 1) {
           byRoot.set(items[i].rootId, items[i]);
+          if (!items[i].archived) activeCount += 1;
         }
         var settings = cinnySettings();
 
-        syncHeaderThreadsButton(roomId, items.length);
+        syncHeaderThreadsButton(roomId, activeCount);
         renderMountedThreadSlots(false);
 
         var inThreadView = !!(
@@ -6350,6 +6871,12 @@
             if (jobUi) {
               pillMeta = jobStatusLabel(jobUi) + (pillMeta ? ' · ' + pillMeta : '');
             }
+            if (rootInfo.archived) {
+              pillMeta = 'Archived' + (pillMeta ? ' · ' + pillMeta : '');
+            }
+            if (rootInfo.customTitle) {
+              pillMeta = rootInfo.customTitle + (pillMeta ? ' · ' + pillMeta : '');
+            }
             var sig = 'root:' + rootInfo.rootId + ':' + rootInfo.count + ':' + pillMeta;
             if (existingBadge && existingBadge.dataset.pewterSig === sig) {
               var holder = existingBadge.parentNode;
@@ -6426,6 +6953,14 @@
     function (ev) {
       if (!ev || ev.key !== 'Escape' || voiceState.mode === 'recording') return;
       if (!threadUiState.open) return;
+      if (threadUiState.renamingRootId) {
+        ev.preventDefault();
+        threadUiState.renamingRootId = null;
+        threadUiState.renameDraft = '';
+        threadUiState.renameFocusPending = false;
+        renderMountedThreadSlots(true);
+        return;
+      }
       // Don't close thread view if an overlay modal/popover is open or RoomInput has active reply/autocomplete
       var portal = document.getElementById('portalContainer');
       if (portal && portal.children && portal.children.length > 0) return;

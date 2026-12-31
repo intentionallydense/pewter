@@ -1805,6 +1805,357 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("CLI_JOB_DISCOVERY_AND_SORT_OK", res.stdout)
 
     @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
+    def test_thread_rename_and_archive_lifecycle(self):
+        init_path = WEB_DIR / "pewter-init.js"
+        script = r"""
+        const fs = require('fs');
+        const code = fs.readFileSync(__INIT_PATH__, 'utf8');
+        global.window = global;
+        window.location = {
+          origin: 'https://pewter.intentiondense.net',
+          host: 'pewter.intentiondense.net',
+          pathname: '/home/%23research%3Apewter.intentiondense.net/',
+        };
+        const store = new Map([
+          ['cinny_access_token', 'tok_meta'],
+          ['cinny_user_id', '@sylvia:pewter.intentiondense.net'],
+          ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+        ]);
+        window.localStorage = {
+          get length() { return store.size; },
+          key: (i) => Array.from(store.keys())[i],
+          getItem: (k) => (store.has(k) ? store.get(k) : null),
+          setItem: (k, v) => store.set(k, String(v)),
+          removeItem: (k) => store.delete(k),
+        };
+        window.navigator = { userAgent: 'Mozilla/5.0', maxTouchPoints: 0 };
+        window.addEventListener = () => {};
+        window.getComputedStyle = () => ({ display: 'flex', flexDirection: 'column' });
+        window.MutationObserver = class { observe() {} };
+
+        const ROOM_ID = '!research:pewter.intentiondense.net';
+        const metaState = new Map([
+          ['$t2', { title: 'Initial Custom', updated_at: 10 }],
+        ]);
+        const putPayloads = [];
+
+        window.fetch = async (url, init) => {
+          const method = (init && init.method) || 'GET';
+          if (url.includes('/_pewter/dictate/events')) return new Promise(() => {});
+          if (url.includes('/directory/room/')) {
+            return { ok: true, status: 200, json: async () => ({ room_id: ROOM_ID }) };
+          }
+          if (url.includes('/joined_members')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                joined: {
+                  '@sylvia:pewter.intentiondense.net': { display_name: 'sylvia' },
+                  '@mica:pewter.intentiondense.net': { display_name: 'mica' },
+                },
+              }),
+            };
+          }
+          if (url.includes('/state/net.intentiondense.pewter.thread_meta/')) {
+            const sk = decodeURIComponent(url.split('/state/net.intentiondense.pewter.thread_meta/')[1]);
+            if (method === 'PUT') {
+              const body = JSON.parse(init.body);
+              putPayloads.push({ sk, body });
+              metaState.set(sk, body);
+              return { ok: true, status: 200, json: async () => ({ event_id: '$st' + putPayloads.length }) };
+            }
+            const cur = metaState.get(sk);
+            return cur
+              ? { ok: true, status: 200, json: async () => cur }
+              : { ok: false, status: 404, json: async () => ({ errcode: 'M_NOT_FOUND' }) };
+          }
+          if (url.includes('/state/m.room.pinned_events')) {
+            return { ok: true, status: 200, json: async () => ({ pinned: [] }) };
+          }
+          if (url.endsWith('/state')) {
+            const arr = [];
+            metaState.forEach((content, state_key) => {
+              arr.push({ type: 'net.intentiondense.pewter.thread_meta', state_key, content });
+            });
+            return { ok: true, status: 200, json: async () => arr };
+          }
+          if (url.includes('/threads')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                chunk: [
+                  {
+                    event_id: '$t1',
+                    sender: '@sylvia:pewter.intentiondense.net',
+                    origin_server_ts: 2000,
+                    type: 'm.room.message',
+                    content: { msgtype: 'm.text', body: 'First topic raw body' },
+                    unsigned: { 'm.relations': { 'm.thread': { count: 2, latest_event: { event_id: '$r1', origin_server_ts: 3000, sender: '@mica:pewter.intentiondense.net' } } } },
+                  },
+                  {
+                    event_id: '$t2',
+                    sender: '@mica:pewter.intentiondense.net',
+                    origin_server_ts: 1000,
+                    type: 'm.room.message',
+                    content: { msgtype: 'm.text', body: 'Second raw body' },
+                    unsigned: { 'm.relations': { 'm.thread': { count: 1, latest_event: { event_id: '$r2', origin_server_ts: 2500, sender: '@sylvia:pewter.intentiondense.net' } } } },
+                  },
+                ],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        };
+
+        const mkText = (t) => ({ nodeType: 3, nodeValue: String(t), get textContent() { return this.nodeValue; } });
+        function matchesSel(el, sel, scopeRoot) {
+          if (!el || el.nodeType !== 1) return false;
+          sel = sel.trim();
+          if (sel.startsWith(':scope >')) {
+            if (el.parentElement !== scopeRoot) return false;
+            sel = sel.slice(8).trim();
+          }
+          if (sel.startsWith('#')) return el.id === sel.slice(1);
+          if (sel.startsWith('.')) return (el.className || '').split(/\s+/).includes(sel.slice(1));
+          const tagAttrM = sel.match(/^([A-Za-z0-9-]+)?\[([A-Za-z0-9_:-]+)(?:="([^"]*)")?\]$/);
+          if (tagAttrM) {
+            if (tagAttrM[1] && el.tagName !== tagAttrM[1].toUpperCase()) return false;
+            if (!el.hasAttribute(tagAttrM[2])) return false;
+            return tagAttrM[3] === undefined ? true : el.getAttribute(tagAttrM[2]) === tagAttrM[3];
+          }
+          return el.tagName === sel.toUpperCase();
+        }
+        const mkEl = (tag) => {
+          const el = {
+            tagName: tag.toUpperCase(),
+            nodeType: 1,
+            id: '',
+            className: '',
+            value: '',
+            disabled: false,
+            children: [],
+            childNodes: [],
+            listeners: {},
+            style: { setProperty() {} },
+            dataset: {},
+            classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+            attributes: new Map(),
+            setAttribute(k, v) {
+              if (k === 'id') this.id = String(v);
+              if (k === 'class') this.className = String(v);
+              this.attributes.set(k, String(v));
+            },
+            getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; },
+            removeAttribute(k) { this.attributes.delete(k); },
+            hasAttribute(k) { return this.attributes.has(k); },
+            appendChild(c) {
+              if (!c) return c;
+              c.parentElement = this;
+              c.parentNode = this;
+              this.childNodes.push(c);
+              if (c.nodeType === 1) this.children.push(c);
+              return c;
+            },
+            insertBefore(c) { return this.appendChild(c); },
+            replaceChild(n, o) {
+              const ci = this.children.indexOf(o);
+              if (ci >= 0) this.children[ci] = n;
+              const ni = this.childNodes.indexOf(o);
+              if (ni >= 0) this.childNodes[ni] = n;
+              n.parentElement = this;
+              n.parentNode = this;
+            },
+            removeChild(c) {
+              this.children = this.children.filter((x) => x !== c);
+              this.childNodes = this.childNodes.filter((x) => x !== c);
+            },
+            remove() { if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); },
+            contains(target) { let cur = target; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; },
+            closest(sel) { let cur = this; while (cur && cur.nodeType === 1) { if (matchesSel(cur, sel, cur.parentElement)) return cur; cur = cur.parentElement; } return null; },
+            addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+            dispatchEvent(ev) { (this.listeners[ev.type] || []).forEach((fn) => fn(ev)); return true; },
+            click() { this.dispatchEvent({ type: 'click', target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} }); },
+            focus() { global.document.activeElement = this; },
+            select() {},
+            querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+            querySelectorAll(sel) {
+              const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+              const out = [];
+              const walk = (n) => {
+                for (const c of n.children || []) {
+                  if (parts.some((p) => matchesSel(c, p, this))) out.push(c);
+                  walk(c);
+                }
+              };
+              walk(this);
+              return out;
+            },
+            get firstElementChild() { return this.children[0] || null; },
+            get lastElementChild() { return this.children[this.children.length - 1] || null; },
+            get firstChild() { return this.childNodes[0] || null; },
+            set textContent(v) { this.children = []; this.childNodes = [mkText(v)]; },
+            get textContent() { return this.childNodes.map((c) => c.textContent || '').join(''); },
+            set innerHTML(h) { this.children = []; this.childNodes = []; if (h) this.childNodes.push(mkText(String(h).replace(/<[^>]+>/g, ''))); },
+            get innerHTML() { return ''; },
+          };
+          return el;
+        };
+
+        const qa = mkEl('div');
+        qa.setAttribute('data-index', '0');
+        const anchor = mkEl('a');
+        anchor.setAttribute('href', '/home/%23research%3Apewter.intentiondense.net');
+        anchor.textContent = 'research';
+        qa.appendChild(anchor);
+        const topbarSlot = mkEl('div');
+        topbarSlot.setAttribute('data-pewter-topbar-slot', ROOM_ID);
+        const listSlot = mkEl('div');
+        listSlot.setAttribute('data-pewter-list-slot', ROOM_ID);
+        const body = mkEl('body');
+        body.appendChild(qa);
+        body.appendChild(topbarSlot);
+        body.appendChild(listSlot);
+
+        global.document = {
+          readyState: 'complete',
+          visibilityState: 'visible',
+          activeElement: null,
+          body,
+          head: mkEl('head'),
+          documentElement: mkEl('html'),
+          createElement: mkEl,
+          createTextNode: mkText,
+          createDocumentFragment: () => mkEl('frag'),
+          createElementNS: (_ns, tag) => mkEl(tag),
+          getElementById: (id) => body.querySelector('#' + id),
+          addEventListener() {},
+          querySelectorAll: (sel) => (sel === '[data-index] a[href]' ? [anchor] : body.querySelectorAll(sel)),
+          querySelector: (sel) => body.querySelector(sel),
+        };
+
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        eval(code);
+
+        (async () => {
+          await sleep(80);
+          // 1. Initial load picks up $t2's custom title from /state
+          let cards = qa.querySelectorAll('.pewter-thread-card');
+          if (cards.length !== 2 || cards[0].children[0].textContent !== 'First topic raw body' || cards[1].children[0].textContent !== 'Initial Custom') {
+            console.error('BAD_INITIAL_CARDS', cards.map((c) => c.textContent));
+            process.exit(2);
+          }
+
+          // 2. Open $t1 and rename inline -> "Clean Renamed Topic"
+          cards[0].click();
+          await sleep(40);
+          const renBtn = topbarSlot.querySelector('[data-pt-rename="1"]');
+          if (!renBtn) { console.error('NO_RENAME_BTN'); process.exit(3); }
+          renBtn.click();
+          const renInput = topbarSlot.querySelector('[data-pt-rename-input="1"]');
+          const renForm = topbarSlot.querySelector('[data-pt-rename-form="1"]');
+          if (!renInput || !renForm || renInput.value !== 'First topic raw body') {
+            console.error('BAD_RENAME_INPUT', renInput && renInput.value);
+            process.exit(4);
+          }
+          renInput.value = 'Clean Renamed Topic';
+          renInput.dispatchEvent({ type: 'input' });
+          renForm.dispatchEvent({ type: 'submit', preventDefault() {} });
+          await sleep(50);
+
+          if (
+            putPayloads.length !== 1 ||
+            putPayloads[0].sk !== '$t1' ||
+            putPayloads[0].body.title !== 'Clean Renamed Topic' ||
+            !Number.isInteger(putPayloads[0].body.updated_at)
+          ) {
+            console.error('BAD_RENAME_PUT', putPayloads);
+            process.exit(5);
+          }
+          if (topbarSlot.querySelector('[data-pt-title="1"]').textContent !== 'Clean Renamed Topic') {
+            console.error('TOPBAR_NOT_RENAMED');
+            process.exit(6);
+          }
+          cards = qa.querySelectorAll('.pewter-thread-card');
+          if (cards[0].children[0].textContent !== 'Clean Renamed Topic') {
+            console.error('SIDEBAR_NOT_RENAMED', cards.map((c) => c.textContent));
+            process.exit(7);
+          }
+
+          // 3. Archive $t1 from topbar -> preserves custom title, closes drawer, hides $t1 from sidebar!
+          const archBtn = topbarSlot.querySelector('[data-pt-archive="1"]');
+          archBtn.click();
+          await sleep(50);
+          const archPut = putPayloads[putPayloads.length - 1];
+          if (archPut.body.title !== 'Clean Renamed Topic' || archPut.body.archived !== true || !Number.isInteger(archPut.body.updated_at)) {
+            console.error('BAD_ARCHIVE_PUT', archPut);
+            process.exit(8);
+          }
+          cards = qa.querySelectorAll('.pewter-thread-card');
+          if (cards.length !== 1 || cards[0].children[0].textContent !== 'Initial Custom') {
+            console.error('ARCHIVED_STILL_IN_SIDEBAR', cards.map((c) => c.textContent));
+            process.exit(9);
+          }
+
+          // 4. Open All threads list -> Active (1) / Archived (1) filter chips + sibling archive buttons (never nested buttons!)
+          const allBtnOpen = qa.querySelector('.pewter-thread-add');
+          allBtnOpen.click();
+          topbarSlot.querySelector('[data-pt-list-btn="1"]').click();
+          await sleep(60);
+          let rows = listSlot.querySelectorAll('.pt-trow');
+          const archFilter = listSlot.querySelector('[data-pt-filter="archived"]');
+          if (rows.length !== 1 || rows[0].getAttribute('data-pt-thread') !== '$t2' || !archFilter || !archFilter.textContent.includes('Archived (1)')) {
+            console.error('BAD_ACTIVE_LIST', rows.length, archFilter && archFilter.textContent);
+            process.exit(10);
+          }
+          // Ensure row archive button is a sibling of .pt-trow, never nested inside .pt-trow
+          if (rows[0].querySelector('[data-pt-row-archive]')) {
+            console.error('NESTED_BUTTON_INSIDE_TROW');
+            process.exit(11);
+          }
+
+          // Switch to Archived (1) and unarchive $t1 directly from the row button
+          archFilter.click();
+          await sleep(30);
+          rows = listSlot.querySelectorAll('.pt-trow');
+          if (rows.length !== 1 || rows[0].getAttribute('data-pt-thread') !== '$t1') {
+            console.error('BAD_ARCHIVED_LIST', rows.length);
+            process.exit(12);
+          }
+          const unarchRowBtn = listSlot.querySelector('[data-pt-row-archive="$t1"]');
+          unarchRowBtn.click();
+          await sleep(50);
+
+          cards = qa.querySelectorAll('.pewter-thread-card');
+          if (cards.length !== 2 || cards[0].children[0].textContent !== 'Clean Renamed Topic') {
+            console.error('UNARCHIVE_DID_NOT_RESTORE_SIDEBAR', cards.map((c) => c.textContent));
+            process.exit(13);
+          }
+
+          // 5. Open $t1 and Reset custom title -> reverts to "First topic raw body"
+          cards[0].click();
+          await sleep(30);
+          topbarSlot.querySelector('[data-pt-rename="1"]').click();
+          const resetBtn = topbarSlot.querySelector('[data-pt-rename-reset="1"]');
+          if (!resetBtn) { console.error('NO_RESET_BTN'); process.exit(14); }
+          resetBtn.click();
+          await sleep(50);
+          cards = qa.querySelectorAll('.pewter-thread-card');
+          if (cards[0].children[0].textContent !== 'First topic raw body') {
+            console.error('RESET_DID_NOT_RESTORE_AUTO_TITLE', cards[0].children[0].textContent);
+            process.exit(15);
+          }
+
+          console.log('THREAD_RENAME_ARCHIVE_OK');
+          process.exit(0);
+        })();
+        """.replace("__INIT_PATH__", json.dumps(str(init_path)))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("THREAD_RENAME_ARCHIVE_OK", res.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
     def test_full_bundle_patch_enables_supports_threads_and_prevents_timeline_reset_deadlock(self):
         # Realistic minified Cinny + matrix-js-sdk surface exercising every sub1 patch in
         # patch_cinny_main_bundle, including:
