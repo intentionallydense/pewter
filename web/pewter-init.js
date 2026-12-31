@@ -2032,8 +2032,13 @@
         'background:var(--pt-success);}',
       '.pt-job-vm[data-vm-state="creating"]::before,.pt-job-vm[data-vm-state="starting"]::before,' +
         '.pt-job-vm[data-vm-state="booting"]::before,.pt-job-vm[data-vm-state="cloning"]::before,' +
+        '.pt-job-vm[data-vm-state="waking"]::before,.pt-job-vm[data-vm-state="restoring"]::before,' +
         '.pt-job-vm[data-vm-state="snapshotting"]::before,.pt-job-vm[data-vm-state="saving"]::before' +
         '{background:var(--pt-warning);}',
+      '.pt-job-vm[data-vm-state="sleeping"],.pt-job-vm[data-vm-state="asleep"]' +
+        '{color:color-mix(in srgb,var(--pt-on-surface) 80%,transparent);}',
+      '.pt-job-vm[data-vm-state="sleeping"]::before,.pt-job-vm[data-vm-state="asleep"]::before' +
+        '{background:transparent;box-shadow:inset 0 0 0 .09375rem var(--pt-warning);}',
       '.pt-job-vm[data-vm-state="failed"]::before,.pt-job-vm[data-vm-state="error"]::before{background:var(--pt-critical);}',
       '.pt-job-vm[data-vm-state="failed"],.pt-job-vm[data-vm-state="error"]{color:var(--pt-critical);}',
       '.pt-job-vm[data-vm-state="deleted"],.pt-job-vm[data-vm-state="reaped"],.pt-job-vm[data-vm-state="stopped"]' +
@@ -3342,6 +3347,14 @@
     openThreadDrawer(roomId, rootId, null);
   };
 
+  var pendingCreateByRoom = new Map();
+
+  window.__pewterPendingCreate = function (roomId, evType) {
+    if (evType !== 'm.room.message' && evType !== 'm.sticker') return null;
+    if (!threadUiState.open || threadUiState.roomId !== roomId) return null;
+    return pendingCreateByRoom.get(roomId) || null;
+  };
+
   window.__pewterAfterSend = function (roomId, threadId, evType, _content, sendProm) {
     if (!sendProm || typeof sendProm.then !== 'function') return sendProm;
     if (
@@ -3349,21 +3362,28 @@
       threadUiState.mode === 'create' &&
       threadUiState.roomId === roomId &&
       !threadId &&
-      (evType === 'm.room.message' || evType === 'm.sticker')
+      (evType === 'm.room.message' || evType === 'm.sticker') &&
+      !pendingCreateByRoom.has(roomId)
     ) {
-      // Transition out of 'create' on the first sent event so multi-file bursts attach to newRootId
-      var capturedCreate = true;
-      sendProm
-        .then(function (res) {
-          var newEid = res && res.event_id;
-          if (!capturedCreate || !newEid) return;
-          capturedCreate = false;
+      // Transition out of 'create' synchronously via pendingCreateByRoom (while sendProm is in flight)
+      // and switch openThreadDrawer immediately on event_id (before pinned_events GET/PUT) so attaching
+      // an image + text in "+ New job" never splits into two separate root threads / VM sessions!
+      var rootProm = sendProm.then(
+        function (res) {
+          if (pendingCreateByRoom.get(roomId) === rootProm) {
+            pendingCreateByRoom.delete(roomId);
+          }
+          var newEid = (res && res.event_id) || null;
+          if (!newEid) return null;
           threadUiState.selectedFolder = '';
           threadUiState.selectedVm = false;
           threadUiState.selectedVmSize = '';
           threadUiState.selectedBackend = '';
           threadUiState.selectedModel = '';
           threadUiState.folderBrowserOpen = false;
+          if (threadUiState.open && threadUiState.roomId === roomId && threadUiState.mode === 'create') {
+            openThreadDrawer(roomId, newEid, null);
+          }
           mxFetchJson(
             '/_matrix/client/v3/rooms/' +
               encodeURIComponent(roomId) +
@@ -3389,10 +3409,18 @@
             .catch(function () {})
             .then(function () {
               invalidateRoomThreads(roomId, true);
-              openThreadDrawer(roomId, newEid, null);
             });
-        })
-        .catch(function () {});
+          return newEid;
+        },
+        function (err) {
+          if (pendingCreateByRoom.get(roomId) === rootProm) {
+            pendingCreateByRoom.delete(roomId);
+          }
+          throw err;
+        }
+      );
+      pendingCreateByRoom.set(roomId, rootProm);
+      rootProm.catch(function () {});
     } else if (threadId) {
       sendProm
         .then(function () {
@@ -3520,6 +3548,12 @@
       case 'snapshotting':
       case 'saving':
         return 'VM snapshotting';
+      case 'sleeping':
+      case 'asleep':
+        return 'VM sleeping';
+      case 'waking':
+      case 'restoring':
+        return 'VM waking';
       case 'deleted':
       case 'reaped':
       case 'stopped':
@@ -3579,6 +3613,7 @@
     var vm = job.vm;
     var state = typeof vm.state === 'string' ? vm.state.trim().toLowerCase() : '';
     var isDown = state === 'deleted' || state === 'reaped' || state === 'stopped';
+    var isAsleep = state === 'sleeping' || state === 'asleep';
     var sLabel = vmStateLabel(state);
     var sType =
       typeof vm.server_type === 'string'
@@ -3586,7 +3621,7 @@
         : typeof vm.type === 'string'
           ? vm.type.trim()
           : '';
-    var elapsedS = !isDown
+    var elapsedS = !isDown && !isAsleep
       ? typeof job.started_at === 'number' && job.started_at > 0
         ? computeJobElapsedSeconds(job, uiState || 'running', true)
         : computeJobElapsedSeconds(job, uiState || 'running', false)
@@ -3601,6 +3636,7 @@
     var compactBits = [headText];
     if (costText) compactBits.push(costText);
     var tipBits = ['Throwaway Cloud VM', headText];
+    if (isAsleep) tipBits.push('snapshot saved (send a message to wake)');
     if (costText) tipBits.push('cost: ' + costText);
     if (sType) tipBits.push('type: ' + sType);
     if (branch) tipBits.push('branch: ' + branch);
@@ -3980,6 +4016,7 @@
       if (!projRec) {
         loadJobsProjectsForRoom(roomId);
       }
+      var vmSleeping = Boolean(vmInfo && (vmInfo.state === 'sleeping' || vmInfo.state === 'asleep'));
       var curVmObj = job && typeof job.vm === 'object' && job.vm ? job.vm : {};
       var curVmType = typeof curVmObj.server_type === 'string' && curVmObj.server_type ? curVmObj.server_type : 'cx23';
       var sizeOpts =
@@ -3988,11 +4025,13 @@
       resizeSel.className = 'pt-job-select';
       resizeSel.setAttribute('data-pt-job-action', 'resize');
       resizeSel.setAttribute('aria-label', 'Resize throwaway VM');
-      resizeSel.disabled = busy;
+      resizeSel.disabled = busy || vmSleeping;
       resizeSel.title =
         inflightAction === 'resize'
           ? 'Resizing throwaway VM in place (~1–3 min)…'
-          : 'Resize throwaway VM in place (reboots VM, keeps disk & commits)';
+          : vmSleeping
+            ? 'VM is sleeping — send a message to wake it before resizing'
+            : 'Resize throwaway VM in place (reboots VM, keeps disk & commits)';
       var hasCurType = false;
       for (var si = 0; si < sizeOpts.length; si++) {
         if (sizeOpts[si] && sizeOpts[si].id === curVmType) {
@@ -4036,7 +4075,9 @@
       finishBtn.title =
         uiState === 'running'
           ? 'Wait for the current turn to end (or click Stop first) before pushing & deleting the VM'
-          : 'Push branch to GitHub & delete throwaway VM';
+          : vmSleeping
+            ? 'Delete sleeping VM snapshot & finish job'
+            : 'Push branch to GitHub & delete throwaway VM';
       finishBtn.addEventListener('click', function () {
         sendJobControlAction(roomId, rootId, sessionId, 'finish');
       });

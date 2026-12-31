@@ -1134,6 +1134,41 @@ class PewterWebTests(unittest.TestCase):
             process.exit(9);
           }
 
+          // Verify sleeping VM state renders "VM sleeping · €0.01" (no live uptime ticking), disables Resize,
+          // and keeps Backend/Model selects + Finish VM active for snapshot cleanup!
+          const sleepingJobCurrent = {
+            session_id: 'ses_sleep1',
+            project: 'ligand',
+            backend: 'claude-code',
+            model: 'claude-opus-5-6',
+            state: 'waiting',
+            waiting_for_human: true,
+            started_at: Math.floor(Date.now() / 1000) - 7200,
+            vm: { state: 'sleeping', server_type: 'cx23', cost_cents: 1 },
+          };
+          fakeRoom.currentState.getStateEvents = (type, sk) =>
+            (type === 'net.intentiondense.pewter.job' && sk === '$sleepRoot') ? { getContent: () => sleepingJobCurrent } : null;
+          window.__pewterOpenThread(ROOM_ID, '$sleepRoot');
+          await new Promise(r => setTimeout(r, 25));
+          const sleepBar = topSlot.querySelector('.pt-job-bar');
+          const sleepVmBadge = sleepBar && sleepBar.querySelector('[data-pt-job-vm="sleeping"]');
+          const sleepResizeSel = sleepBar && sleepBar.querySelector('[data-pt-job-action="resize"]');
+          const sleepFinishBtn = sleepBar && sleepBar.querySelector('[data-pt-job-action="finish"]');
+          const sleepModelSel = sleepBar && sleepBar.querySelector('[data-pt-job-action="model"]');
+          if (
+            !sleepVmBadge ||
+            sleepVmBadge.textContent !== 'VM sleeping · €0.01' ||
+            !sleepResizeSel ||
+            !sleepResizeSel.disabled ||
+            !sleepFinishBtn ||
+            sleepFinishBtn.disabled ||
+            !sleepModelSel ||
+            sleepModelSel.disabled
+          ) {
+            console.error('BAD_SLEEPING_VM_BAR', sleepVmBadge && sleepVmBadge.textContent, sleepResizeSel && sleepResizeSel.disabled);
+            process.exit(9);
+          }
+
           // Click sidebar '+' (New thread) -> switches to 'create' mode with @ligand:<project> chips + folder picker,
           // attaches net.intentiondense.pewter.folder via __pewterSendThreadId, and __pewterAfterSend pins & opens new root!
           const addBtn = qa.querySelector('.pewter-thread-add');
@@ -1311,7 +1346,24 @@ class PewterWebTests(unittest.TestCase):
             console.error('MISSING_FOLDER_CONTENT_KEY', sendTid, msgContent);
             process.exit(10);
           }
-          await window.__pewterAfterSend(ROOM_ID, null, 'm.room.message', msgContent, Promise.resolve({ event_id: '$newJob2' }));
+          let resolveNewJob2 = null;
+          const newJob2Prom = new Promise((res) => { resolveNewJob2 = res; });
+          window.__pewterAfterSend(ROOM_ID, null, 'm.room.message', msgContent, newJob2Prom);
+          const inflightCreateProm = window.__pewterPendingCreate(ROOM_ID, 'm.room.message');
+          if (!inflightCreateProm) {
+            console.error('MISSING_PENDING_CREATE_PROMISE_WHILE_ROOT_INFLIGHT');
+            process.exit(11);
+          }
+          resolveNewJob2({ event_id: '$newJob2' });
+          const resolvedRootId = await inflightCreateProm;
+          if (
+            resolvedRootId !== '$newJob2' ||
+            window.__pewterPendingCreate(ROOM_ID, 'm.room.message') !== null ||
+            window.__pewterActiveRootId(ROOM_ID) !== '$newJob2'
+          ) {
+            console.error('IMMEDIATE_CREATE_TO_THREAD_TRANSITION_FAILED', resolvedRootId, window.__pewterActiveRootId(ROOM_ID));
+            process.exit(11);
+          }
           await new Promise(r => setTimeout(r, 30));
           if (!pinnedEvents.includes('$newJob2') || window.__pewterActiveRootId(ROOM_ID) !== '$newJob2') {
             console.error('CREATE_TO_THREAD_TRANSITION_FAILED', pinnedEvents, window.__pewterActiveRootId(ROOM_ID));
@@ -1484,6 +1536,56 @@ class PewterWebTests(unittest.TestCase):
             T1_events.push({{ getId: () => '$react1' }});
             const reactEv = {{ isRelation: (rt) => rt === 'm.annotation' }};
             room.emit(mod.ot.Timeline, reactEv, room, false, false, {{ timeline: T1, liveEvent: false }});
+
+            // Verify concurrent "+ New job" burst (text + attached image fired before Event #1's PUT resolves)
+            // serializes Event #2 onto Event #1's thread root instead of creating two separate root threads!
+            const sentComplete = [];
+            let resolveFirstRoot = null;
+            cli.sendCompleteEvent = (o) => {{
+              sentComplete.push(o);
+              if (sentComplete.length === 1) {{
+                return new Promise((res) => {{ resolveFirstRoot = res; }});
+              }}
+              return Promise.resolve({{ event_id: '$reply2' }});
+            }};
+            let createMode = true;
+            let pendingProm = null;
+            window.__pewterPendingCreate = (rid, u) => (rid === '!jobs:p' && u === 'm.room.message') ? pendingProm : null;
+            window.__pewterSendThreadId = (rid, u, content) => {{
+              if (createMode) {{
+                content['net.intentiondense.pewter.vm'] = true;
+                content.body = '@ligand:ligand cc ' + content.body;
+                return null;
+              }}
+              return '$rootJob1';
+            }};
+            window.__pewterAfterSend = (rid, tid, u, content, prom) => {{
+              if (createMode && !tid && !pendingProm) {{
+                pendingProm = prom.then((res) => {{
+                  createMode = false;
+                  pendingProm = null;
+                  return res.event_id;
+                }});
+              }}
+              return prom;
+            }};
+            const pText = cli.sendEvent('!jobs:p', null, 'm.room.message', {{ msgtype: 'm.text', body: 'recreate this in blender' }});
+            const pImg = cli.sendEvent('!jobs:p', null, 'm.room.message', {{ msgtype: 'm.image', body: 'image.png' }});
+            resolveFirstRoot({{ event_id: '$rootJob1' }});
+            await Promise.all([pText, pImg]);
+            if (
+              sentComplete.length !== 2 ||
+              sentComplete[0].threadId !== null ||
+              sentComplete[0].eventObject.content['net.intentiondense.pewter.vm'] !== true ||
+              sentComplete[1].threadId !== '$rootJob1' ||
+              sentComplete[1].eventObject.content['net.intentiondense.pewter.vm'] !== undefined ||
+              sentComplete[1].eventObject.content.body !== 'image.png' ||
+              !sentComplete[1].eventObject.content['m.relates_to'] ||
+              sentComplete[1].eventObject.content['m.relates_to'].event_id !== '$rootJob1'
+            ) {{
+              console.error('BURST_CREATE_SPLIT_BUG', JSON.stringify(sentComplete));
+              process.exit(6);
+            }}
             console.log('BUNDLE_PATCH_RACE_TEST_OK', mounted.Ue.v.range);
             """
             r = subprocess.run(["node", "--input-type=module", "-e", runner], capture_output=True, text=True)
