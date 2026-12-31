@@ -153,6 +153,13 @@ class Engine:
             return bool(acfg["latch_until_read"])
         return (acfg.get("sink") or {}).get("type") != "webhook"
 
+    def _cooldown_s(self, agent: str) -> float:
+        """Turn-serialization hold after delivering a wake (for external webhook routines that spawn
+        parallel runs per HTTP POST and cannot be polled via `is_busy`), cleared early when the agent posts."""
+        acfg = self.cfg["agents"].get(agent) or {}
+        raw = acfg.get("cooldown_s", (acfg.get("sink") or {}).get("cooldown_s", 0.0))
+        return max(0.0, float(raw or 0.0))
+
     def is_dm(self, agent: str, room: str) -> bool:
         if (self.cfg["agents"].get(agent) or {}).get("observer"):
             return False
@@ -474,6 +481,8 @@ class Engine:
             # own post (or ligand's own @job-* worker puppet) never wakes self or burns @ligand's
             # non-human RATE_N wake budget; ligand routes sibling crew wakes internally (member_posted).
             if countable:                   # remember threads the agent posted in (threads) and started (roots)
+                if sender == agent:
+                    A["busy_until"] = 0.0   # agent finished its turn and posted: release any cooldown hold
                 A.setdefault("threads", {})[job_scope] = now
                 if not thread and sender == agent:
                     A.setdefault("roots", {})[job_scope] = now
@@ -622,11 +631,14 @@ class Engine:
         for agent, A in self.s["agents"].items():
             if agent not in self.cfg["agents"]:
                 continue
+            busy_until = float(A.get("busy_until") or 0.0)
             rooms = []
             hit = False
             for slot in ("pending", "digest"):
                 w = A[slot]
                 if not w or w["due"] > now:
+                    continue
+                if now < busy_until:
                     continue
                 if slot == "pending" and self._someone_typing(agent, w, now):
                     w["due"] = min(w["created"] + self.max_debounce, now + min(self.debounce, 2.0))
@@ -677,9 +689,10 @@ class Engine:
         for agent, A in self.s["agents"].items():
             if agent not in self.cfg["agents"] or (agents is not None and agent not in agents):
                 continue
+            busy_until = float(A.get("busy_until") or 0.0)
             for slot in ("pending", "digest"):
                 w = A[slot]
-                if not w or w["due"] > now:
+                if not w or w["due"] > now or now < busy_until:
                     continue
                 items = [it for it in w["items"]
                          if (it["room"] in A["invites"] if it.get("invite")
@@ -701,6 +714,10 @@ class Engine:
                     self._log(agent, now, "suppressed", "rate", items, w["reasons"])
                     continue
                 A[slot] = None
+                cd = self._cooldown_s(agent)
+                if cd > 0:
+                    busy_until = now + cd
+                    A["busy_until"] = busy_until
                 if not has_human:
                     A["delivered"].append(now)
                 for it in items:

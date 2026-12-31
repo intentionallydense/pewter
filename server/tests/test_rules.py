@@ -844,3 +844,28 @@ class LigandAndJobThreads(Sim):
         w_t = self.jobs(self.LIG)
         self.assertEqual(len(w_t), 1)
         self.assertIn("thread", w_t[0]["reasons"])
+
+    def test_webhook_cooldown_serializes_overlapping_runs_and_releases_on_reply(self):
+        # Configure BEE as an observer webhook agent with cooldown_s=90 (like @argon)
+        self.cfg["agents"][BEE].update({"observer": True, "cooldown_s": 90, "default_wake": "all",
+                                        "sink": {"type": "webhook", "url": "https://example.invalid/hook"}})
+        self.e.set_room_members(GEN, [ADM, BEE])
+
+        # Message 1 wakes BEE after debounce; busy_until is now t + 90s
+        self.post(GEN, ADM, "oh huh we should do this with balatro", to=(BEE,))
+        self.assertEqual(len(self.jobs(BEE)), 1)
+
+        # Follow-ups 2s and 8s later MUST be held & coalesced instead of spawning parallel runs!
+        self.post(GEN, ADM, "wait to what extent have people done this?", to=(BEE,))
+        self.now += 6
+        self.post(GEN, ADM, "and what about ante 3?", to=(BEE,))
+        self.assertEqual(self.jobs(BEE), [])
+        self.assertEqual(self.e.due_candidates(self.now), [])
+
+        # At t + 35s, BEE finishes run #1 and posts its reply -> releases busy_until immediately,
+        # delivering the coalesced follow-up batch once instead of overlapping!
+        self.now += 20
+        self.post(GEN, BEE, "here is my answer!", to=(BEE,))
+        w2 = self.e.due(self.now)
+        self.assertEqual(len(w2), 1)
+        self.assertEqual(w2[0]["rooms"][0]["count"], 2)
