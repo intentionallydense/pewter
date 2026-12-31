@@ -333,8 +333,11 @@ class Engine:
             self.s["quiet"][room] = bool(c.get("quiet"))
         elif t == JOB_TYPE and isinstance(ev.get("state_key"), str) and ev["state_key"].startswith("$"):
             scope = room + "|" + ev["state_key"]
-            if c.get("state") in ("running", "paused"):
+            if c.get("state") in ("running", "waiting", "paused"):
                 self.s["jobs"][scope] = {"state": c["state"], "project": c.get("project"), "swarm_id": c.get("swarm_id")}
+                if c.get("project"):
+                    prev_p = (self.s["ligand_threads"].get(scope) or {}).get("projects", []) if isinstance(self.s["ligand_threads"].get(scope), dict) else []
+                    self.s["ligand_threads"][scope] = {"projects": list(dict.fromkeys([*prev_p, c["project"]])), "at": self._now or 0.0}
             else:
                 self.s["jobs"].pop(scope, None)
         elif t == "m.room.member" and room in self.s["room_members"]:

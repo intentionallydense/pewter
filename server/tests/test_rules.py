@@ -709,6 +709,25 @@ class LigandAndJobThreads(Sim):
         self.assertEqual(j_follow["events"], [{"room": GEN, "event_id": follow["event_id"], "sender": ADM,
                                                "thread": root["event_id"], "projects": ["ligand"]}])
 
+        # Even if the waker restarts (initial sync) after a job enters `state="waiting"` (losing pre-restart
+        # `ligand_threads`), the `net.intentiondense.pewter.job` state event preserves `project` so human
+        # follow-ups still include `projects: ["ligand"]` and aren't dropped by `pewter-wake-filter.py`!
+        fresh_cfg = {"humans": [ADM], "agents": {self.LIG: {"default_wake": "mentions"}}}
+        fresh = Engine(fresh_cfg)
+        waiting_job = {"event_id": "$jw", "type": JOB_TYPE, "state_key": root["event_id"], "sender": self.LIG,
+                       "content": {"session_id": "ses_1", "project": "ligand", "state": "waiting"}}
+        fresh.ingest(self.LIG, {"next_batch": "s_init", "rooms": {"join": {GEN: {
+            "timeline": {"events": []}, "state": {"events": [waiting_job]},
+            "account_data": {"events": []}, "ephemeral": {"events": []}, "summary": {}}}, "invite": {}, "leave": {}},
+            "account_data": {"events": []}}, self.now)
+        after_wait = self.ev(ADM, "so you understand the proof?", mentions=[], thread=root["event_id"])
+        fresh.ingest(self.LIG, {"next_batch": "s_next", "rooms": {"join": {GEN: {
+            "timeline": {"events": [after_wait]}, "state": {"events": []},
+            "account_data": {"events": []}, "ephemeral": {"events": []}, "summary": {}}}, "invite": {}, "leave": {}},
+            "account_data": {"events": []}}, self.now + 1)
+        [j_wait] = fresh.due(self.now + 6)
+        self.assertEqual(j_wait["events"][0]["projects"], ["ligand"])
+
     def test_job_thread_20_hop_budget_and_strict_containment(self):
         root = self.post(GEN, ADM, "@ligand:ligand fan out", mentions=[], to=(self.LIG, self.EMBER, self.FERN))
         _ = self.due()
