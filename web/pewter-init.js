@@ -2187,13 +2187,23 @@
 
   function normalizedJobUiState(job) {
     if (!job || typeof job !== 'object') return '';
-    if (job.waiting_for_human === true || job.state === 'waiting') return 'waiting';
     var s = String(job.state || '').toLowerCase();
-    if (s === 'running' || s === 'working') return 'running';
     if (s === 'paused') return 'paused';
     if (s === 'stopped' || s === 'interrupted') return 'stopped';
     if (s === 'failed' || s === 'error') return 'failed';
     if (s === 'ended' || s === 'done' || s === 'completed') return 'done';
+    var isSwarm = typeof job.swarm_id === 'string' && job.swarm_id.indexOf('swm_') === 0;
+    if (
+      !isSwarm &&
+      Array.isArray(job.members) &&
+      job.members.some(function (m) {
+        return m && (m.state === 'working' || m.state === 'running');
+      })
+    ) {
+      return 'running';
+    }
+    if (job.waiting_for_human === true || s === 'waiting') return 'waiting';
+    if (s === 'running' || s === 'working') return 'running';
     return s || 'running';
   }
 
@@ -3381,6 +3391,7 @@
 
   function formatJobMetricsSummary(job, uiState) {
     var parts = [];
+    var isSwarm = Boolean(typeof job.swarm_id === 'string' && job.swarm_id.indexOf('swm_') === 0);
     var actA = typeof job.active_agents === 'number' ? job.active_agents : null;
     var totA = typeof job.total_agents === 'number' ? job.total_agents : null;
     if (actA !== null && totA !== null && totA > 0) {
@@ -3391,10 +3402,12 @@
       var working = job.members.filter(function (m) {
         return m && (m.state === 'working' || m.state === 'running');
       }).length;
-      parts.push(working + ' of ' + job.members.length + (job.members.length === 1 ? ' agent' : ' agents'));
+      var noun = isSwarm
+        ? job.members.length === 1 ? ' agent' : ' agents'
+        : job.members.length === 1 ? ' peer' : ' peers';
+      parts.push(working + ' of ' + job.members.length + noun);
     }
 
-    var isSwarm = Boolean(typeof job.swarm_id === 'string' && job.swarm_id.indexOf('swm_') === 0);
     if (isSwarm) {
       var usedTok = typeof job.tokens_used === 'number' ? job.tokens_used : null;
       var budTok = typeof job.token_budget === 'number' && job.token_budget > 0 ? job.token_budget : null;

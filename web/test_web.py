@@ -1007,6 +1007,40 @@ class PewterWebTests(unittest.TestCase):
             process.exit(9);
           }
 
+          // Verify non-swarm VM peer crew (no swarm_id, coordinator waiting while 1 of 2 peers is working)
+          // renders as "Working" + "1 of 2 peers" instead of falsely showing "Turn done · waiting for you"!
+          let fakeJobCurrent = {
+            session_id: 'ses_crew1',
+            project: 'ligand',
+            state: 'waiting',
+            waiting_for_human: true,
+            started_at: Math.floor(Date.now() / 1000) - 180,
+            vm: { state: 'running', server_type: 'cx23', cost_cents: 1 },
+            members: [
+              { name: 'scout', state: 'working' },
+              { name: 'tests', state: 'idle' },
+            ],
+          };
+          fakeRoom.currentState.getStateEvents = (type, sk) =>
+            (type === 'net.intentiondense.pewter.job' && sk === '$root1') ? { getContent: () => fakeJobCurrent } : null;
+          // Clear optimistic patch by opening away and back after forcing state refresh
+          delete fakeJobState.swarm_id;
+          Object.assign(fakeJobState, fakeJobCurrent);
+          fakeRoom.currentState.getStateEvents = (type, sk) =>
+            (type === 'net.intentiondense.pewter.job' && sk === '$newCrewRoot') ? { getContent: () => fakeJobCurrent } : null;
+          window.__pewterOpenThread(ROOM_ID, '$newCrewRoot');
+          await new Promise(r => setTimeout(r, 25));
+          const crewBar = topSlot.querySelector('.pt-job-bar');
+          if (
+            !crewBar ||
+            !crewBar.textContent.includes('Working') ||
+            crewBar.textContent.includes('Turn done') ||
+            !crewBar.textContent.includes('1 of 2 peers')
+          ) {
+            console.error('BAD_CREW_PEER_WORKING_BAR', crewBar && crewBar.textContent);
+            process.exit(9);
+          }
+
           // Click sidebar '+' (New thread) -> switches to 'create' mode with @ligand:<project> chips + folder picker,
           // attaches net.intentiondense.pewter.folder via __pewterSendThreadId, and __pewterAfterSend pins & opens new root!
           const addBtn = qa.querySelector('.pewter-thread-add');
