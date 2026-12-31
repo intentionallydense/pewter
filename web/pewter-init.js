@@ -1810,7 +1810,8 @@
   var roomThreadsInflight = new Map();
   var roomJobsCache = new Map(); // roomId -> Map<rootId, jobContent>
   var roomJobsOptimistic = new Map(); // roomId + '|' + rootId -> { patch, expiresAt }
-  var roomJobsInflight = new Set(); // roomId + '|' + rootId
+  var roomJobsInflight = new Set();
+  var roomJobsActionInflight = new Map(); // roomId + '|' + rootId
   var THREAD_CACHE_TTL_MS = 45000;
 
   var threadUiState = {
@@ -2045,6 +2046,11 @@
       '.pt-job-btn[data-danger="1"]:hover,.pt-job-btn[data-danger="1"]:focus-visible{background:var(--pt-tint-critical);' +
         'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pt-critical) 55%,transparent);}',
       '.pt-job-btn:disabled{opacity:.42;cursor:default;background:transparent;}',
+      '.pt-job-select{height:1.625rem;padding:0 .5rem;border:none;border-radius:.375rem;font:inherit;font-size:.75rem;' +
+        'line-height:1rem;font-weight:600;color:var(--pt-on-surface);background:var(--pt-surface);cursor:pointer;' +
+        'box-shadow:inset 0 0 0 1px var(--pt-surface-line);transition:background-color .12s ease,box-shadow .12s ease;}',
+      '.pt-job-select:hover,.pt-job-select:focus-visible{background:var(--pt-surface-hover);outline:none;}',
+      '.pt-job-select:disabled{opacity:.42;cursor:default;background:transparent;}',
       /* Narrow thread column: keep state + controls on one row and drop the metrics onto their own line. */
       '@container (max-width:46rem){.pt-job-metrics{order:9;flex:1 1 100%;padding-left:0;}}',
       /* Phone: state, then details, then actions, each on its own left-aligned line. */
@@ -3594,7 +3600,7 @@
       barLabel: barBits.join(' · '),
       compact: compactBits.join(' · '),
       tooltip: tipBits.join(' · '),
-      sig: [state, uptimeText, costText, branch].join(':'),
+      sig: [state, sType, uptimeText, costText, branch].join(':'),
     };
   }
 
@@ -3660,15 +3666,17 @@
       .join('\n');
   }
 
-  function sendJobControlAction(roomId, rootId, targetId, action) {
+  function sendJobControlAction(roomId, rootId, targetId, action, extraBody) {
     var tok = storedAccessToken();
     if (!tok || !targetId) return;
     var key = roomId + '|' + rootId;
     if (roomJobsInflight.has(key)) return;
     roomJobsInflight.add(key);
+    roomJobsActionInflight.set(key, action);
     threadUiState.jobError = '';
     renderMountedThreadSlots(true);
 
+    var reqPayload = Object.assign({ room_id: roomId, thread_id: rootId }, extraBody || {});
     var fetchFn = origFetch || window.fetch;
     fetchFn
       .call(
@@ -3680,7 +3688,7 @@
             Authorization: 'Bearer ' + tok,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ room_id: roomId, thread_id: rootId }),
+          body: JSON.stringify(reqPayload),
         }
       )
       .then(function (res) {
@@ -3693,27 +3701,47 @@
             if (!res.ok) {
               throw new Error((data && data.error) || 'Job control HTTP ' + res.status);
             }
+            if (action === 'resize' && data && data.ligand && data.ligand.resized === false && data.ligand.error) {
+              throw new Error(data.ligand.error);
+            }
             return data;
           });
       })
-      .then(function () {
+      .then(function (data) {
         roomJobsInflight.delete(key);
-        var nextState =
-          action === 'pause'
-            ? 'paused'
-            : action === 'resume'
-              ? 'running'
-              : action === 'finish'
-                ? 'done'
-                : 'stopped';
-        var patch = { state: nextState, waiting_for_human: false, updated_at: Date.now() / 1000 };
-        if (action === 'finish') {
-          var curJob = getJobStateForThread(roomId, rootId);
-          var curVm = curJob && typeof curJob.vm === 'object' ? curJob.vm : {};
-          patch.vm = Object.assign({}, curVm, { state: 'deleted' });
+        roomJobsActionInflight.delete(key);
+        var curJob = getJobStateForThread(roomId, rootId);
+        var curVm = curJob && typeof curJob.vm === 'object' ? curJob.vm : {};
+        var patch;
+        if (action === 'resize') {
+          var lig = data && data.ligand ? data.ligand : null;
+          var newType =
+            (lig && typeof lig.server_type === 'string' && lig.server_type) ||
+            (extraBody && extraBody.server_type) ||
+            curVm.server_type ||
+            'cx23';
+          patch = {
+            updated_at: Date.now() / 1000,
+            vm: Object.assign({}, curVm, { state: 'running', server_type: newType }),
+          };
+        } else {
+          var nextState =
+            action === 'pause'
+              ? 'paused'
+              : action === 'resume'
+                ? 'running'
+                : action === 'finish'
+                  ? 'done'
+                  : 'stopped';
+          patch = { state: nextState, waiting_for_human: false, updated_at: Date.now() / 1000 };
+          if (action === 'finish') {
+            patch.vm = Object.assign({}, curVm, { state: 'deleted' });
+          }
         }
+        var prevOpt = roomJobsOptimistic.get(key);
+        var prevPatch = prevOpt && prevOpt.expiresAt > Date.now() && prevOpt.patch ? prevOpt.patch : {};
         roomJobsOptimistic.set(key, {
-          patch: patch,
+          patch: Object.assign({}, prevPatch, patch),
           expiresAt: Date.now() + 8000,
         });
         renderMountedThreadSlots(true);
@@ -3721,6 +3749,7 @@
       })
       .catch(function (err) {
         roomJobsInflight.delete(key);
+        roomJobsActionInflight.delete(key);
         threadUiState.jobError = (err && err.message) || 'Could not update job state.';
         renderMountedThreadSlots(true);
       });
@@ -3756,12 +3785,13 @@
     bar.appendChild(pill);
 
     var vmInfo = formatJobVmInfo(job, uiState);
+    var inflightAction = roomJobsActionInflight.get(roomId + '|' + rootId) || '';
     if (vmInfo) {
       var vmBadge = document.createElement('span');
       vmBadge.className = 'pt-job-vm';
       vmBadge.setAttribute('data-pt-job-vm', vmInfo.state);
       vmBadge.setAttribute('data-vm-state', vmInfo.state);
-      vmBadge.textContent = vmInfo.barLabel;
+      vmBadge.textContent = inflightAction === 'resize' ? 'Resizing VM…' : vmInfo.barLabel;
       vmBadge.title = vmInfo.tooltip;
       bar.appendChild(vmBadge);
     }
@@ -3812,6 +3842,56 @@
     }
 
     if (sessionId && vmLive && canAdminJob) {
+      if (!projRec) {
+        ensureRoomProjectsLoaded(roomId);
+      }
+      var curVmObj = job && typeof job.vm === 'object' && job.vm ? job.vm : {};
+      var curVmType = typeof curVmObj.server_type === 'string' && curVmObj.server_type ? curVmObj.server_type : 'cx23';
+      var sizeOpts =
+        projRec && Array.isArray(projRec.vmSizes) && projRec.vmSizes.length > 0 ? projRec.vmSizes : FALLBACK_VM_SIZES;
+      var resizeSel = document.createElement('select');
+      resizeSel.className = 'pt-job-select';
+      resizeSel.setAttribute('data-pt-job-action', 'resize');
+      resizeSel.setAttribute('aria-label', 'Resize throwaway VM');
+      resizeSel.disabled = busy;
+      resizeSel.title =
+        inflightAction === 'resize'
+          ? 'Resizing throwaway VM in place (~1–3 min)…'
+          : 'Resize throwaway VM in place (reboots VM, keeps disk & commits)';
+      var hasCurType = false;
+      for (var si = 0; si < sizeOpts.length; si++) {
+        if (sizeOpts[si] && sizeOpts[si].id === curVmType) {
+          hasCurType = true;
+          break;
+        }
+      }
+      if (!hasCurType) {
+        var curOpt = document.createElement('option');
+        curOpt.value = curVmType;
+        curOpt.textContent = curVmType;
+        curOpt.selected = true;
+        resizeSel.appendChild(curOpt);
+      }
+      for (var sj = 0; sj < sizeOpts.length; sj++) {
+        var sz = sizeOpts[sj];
+        if (!sz || !sz.id) continue;
+        var optEl = document.createElement('option');
+        optEl.value = sz.id;
+        var metaBits = [];
+        if (typeof sz.vcpu === 'number' && sz.vcpu > 0) metaBits.push(sz.vcpu + 'c');
+        if (typeof sz.ram_gb === 'number' && sz.ram_gb > 0) metaBits.push(sz.ram_gb + ' GB');
+        optEl.textContent = metaBits.length > 0 ? sz.id + ' · ' + metaBits.join(' · ') : sz.id;
+        if (sz.id === curVmType) optEl.selected = true;
+        resizeSel.appendChild(optEl);
+      }
+      resizeSel.value = curVmType;
+      resizeSel.addEventListener('change', function (ev) {
+        var nextType = String((ev && ev.target && ev.target.value) || '').trim();
+        if (!nextType || nextType === curVmType) return;
+        sendJobControlAction(roomId, rootId, sessionId, 'resize', { server_type: nextType });
+      });
+      controls.appendChild(resizeSel);
+
       var finishBtn = document.createElement('button');
       finishBtn.type = 'button';
       finishBtn.className = 'pt-job-btn';

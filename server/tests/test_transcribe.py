@@ -356,13 +356,21 @@ class JobControlBridgeTests(TranscribeTests):
         self.assertEqual(self.lig_calls[-1][1], "/api/sessions/ses_solo9/interrupt")
         self.assertEqual(self._job_ctrl("ses_solo9", "pause", {"room_id": self.gen}, self.tweft)[0], 400)
 
-        # VM finish requires room admin (PL >= 100): moderator weft (PL 50) gets 403; admin/v12 creator forwards to /vm/finish
+        # VM finish & resize require room admin (PL >= 100): moderator weft (PL 50) gets 403; admin/v12 creator forwards cleanly
         self.assertEqual(self._job_ctrl("ses_solo9", "finish", {"room_id": self.gen}, self.tweft)[0], 403)
         self.assertEqual(self._job_ctrl("swm_alpha1", "finish", {"room_id": self.gen}, self.tadm)[0], 400)
         c5, b5 = self._job_ctrl("ses_solo9", "finish", {"room_id": self.gen, "push": True}, self.tadm)
         self.assertEqual(c5, 200, b5)
         self.assertEqual(self.lig_calls[-1][1], "/api/sessions/ses_solo9/vm/finish")
         self.assertEqual(self.lig_calls[-1][2], {"push": True})
+
+        self.assertEqual(self._job_ctrl("ses_solo9", "resize", {"room_id": self.gen, "server_type": "cx53"}, self.tweft)[0], 403)
+        self.assertEqual(self._job_ctrl("swm_alpha1", "resize", {"room_id": self.gen, "server_type": "cx53"}, self.tadm)[0], 400)
+        self.assertEqual(self._job_ctrl("ses_solo9", "resize", {"room_id": self.gen, "server_type": "../bad"}, self.tadm)[0], 400)
+        c6, b6 = self._job_ctrl("ses_solo9", "resize", {"room_id": self.gen, "server_type": "cx53"}, self.tadm)
+        self.assertEqual(c6, 200, b6)
+        self.assertEqual(self.lig_calls[-1][1], "/api/sessions/ses_solo9/vm/resize")
+        self.assertEqual(self.lig_calls[-1][2], {"server_type": "cx53"})
 
 
 if __name__ == "__main__":

@@ -836,6 +836,10 @@ class PewterWebTests(unittest.TestCase):
           if (url.includes('/_pewter/jobs/swm_alpha1/pause') || url.includes('/_pewter/jobs/ses_vm1/finish')) {
             return { ok: true, status: 200, json: async () => ({ ok: true }) };
           }
+          if (url.includes('/_pewter/jobs/ses_vm1/resize')) {
+            const reqObj = init && init.body ? JSON.parse(init.body) : {};
+            return { ok: true, status: 200, json: async () => ({ ok: true, ligand: { resized: true, server_type: reqObj.server_type || 'cx43' } }) };
+          }
           return { ok: true, status: 200, json: async () => ({}) };
         };
 
@@ -1019,8 +1023,35 @@ class PewterWebTests(unittest.TestCase):
             process.exit(9);
           }
 
+          // Change [Resize VM] select -> POST /_pewter/jobs/ses_vm1/resize & optimistic "VM cx43" while preserving "Waiting for you"!
+          const resizeSel = updatedJobBar.querySelector('[data-pt-job-action="resize"]');
+          if (!resizeSel || resizeSel.disabled) { console.error('NO_RESIZE_VM_SELECT', resizeSel); process.exit(9); }
+          resizeSel.value = 'cx43';
+          resizeSel.dispatchEvent({ type: 'change', target: resizeSel });
+          await new Promise(r => setTimeout(r, 25));
+          const resizeReq = sentRequests.find(x => x.url.includes('/_pewter/jobs/ses_vm1/resize'));
+          const resizeBody = resizeReq ? JSON.parse(resizeReq.init.body) : null;
+          if (!resizeReq || resizeReq.init.headers.Authorization !== 'Bearer tok_jobs' || !resizeBody || resizeBody.server_type !== 'cx43') {
+            console.error('BAD_RESIZE_VM_REQUEST', resizeReq, resizeBody);
+            process.exit(9);
+          }
+          const resizedJobBar = topSlot.querySelector('.pt-job-bar');
+          const resizedVmBadge = resizedJobBar && resizedJobBar.querySelector('[data-pt-job-vm]');
+          const resizedSelAfter = resizedJobBar && resizedJobBar.querySelector('[data-pt-job-action="resize"]');
+          if (
+            !resizedJobBar ||
+            !resizedVmBadge ||
+            !resizedVmBadge.title.includes('type: cx43') ||
+            !resizedSelAfter ||
+            resizedSelAfter.value !== 'cx43' ||
+            !resizedJobBar.textContent.includes('Paused')
+          ) {
+            console.error('MISSING_OPTIMISTIC_RESIZED_VM_STATE', resizedJobBar && resizedJobBar.textContent, resizedVmBadge && resizedVmBadge.title);
+            process.exit(9);
+          }
+
           // Click [Finish VM] -> POST /_pewter/jobs/ses_vm1/finish & optimistic "Done" + "VM deleted" UI!
-          const finishBtn = updatedJobBar.querySelector('[data-pt-job-action="finish"]');
+          const finishBtn = resizedJobBar.querySelector('[data-pt-job-action="finish"]');
           if (!finishBtn || finishBtn.disabled) { console.error('NO_FINISH_VM_BTN', finishBtn); process.exit(9); }
           finishBtn.click();
           await new Promise(r => setTimeout(r, 25));

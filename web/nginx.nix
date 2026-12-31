@@ -83,13 +83,13 @@ in
       '';
     };
 
-    # Authenticated `#jobs` thread-header Pause / Resume / Stop / Finish VM bridge to local `ligand`,
-    # gated by Continuwuity Bearer auth + Room v12 moderator/admin power (150s covers 120s `vm_detach` push).
+    # Authenticated `#jobs` thread-header Pause / Resume / Stop / Finish / Resize VM bridge to local `ligand`,
+    # gated by Continuwuity Bearer auth + Room v12 moderator/admin power (330s covers 300s `vm/resize` & 120s `vm_detach`).
     "^~ /_pewter/jobs/" = {
       proxyPass = transcribeUpstream;
       extraConfig = ''
         client_max_body_size 64k;
-        proxy_read_timeout 150s;
+        proxy_read_timeout 330s;
         add_header X-Content-Type-Options "nosniff" always;
       '';
     };

@@ -163,7 +163,8 @@ DICTATE_MAX_WAIT_S = 55.0  # long-poll ceiling (nginx proxy_read_timeout is 70 s
 DICTATE_SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 DICTATE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
-JOB_ROUTE_RE = re.compile(r"^/_pewter/jobs/((?:swm|ses)_[A-Za-z0-9_]{1,64})/(pause|resume|stop|finish)$")
+JOB_ROUTE_RE = re.compile(r"^/_pewter/jobs/((?:swm|ses)_[A-Za-z0-9_]{1,64})/(pause|resume|stop|finish|resize)$")
+VM_SERVER_TYPE_RE = re.compile(r"^[a-z0-9]{2,16}$")
 ROOM_ID_RE = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")
 LIGAND_SENDER_RE = re.compile(r"^@ligand(?:-[A-Za-z0-9._=/+-]+)?:", re.IGNORECASE)
 JOB_STATE_TYPE = "net.intentiondense.pewter.job"
@@ -528,8 +529,8 @@ def make_handler(svc: TranscribeService):
             pl = room_power_from_state(state, user_id)
             if pl < MODERATOR_PL:
                 return self._json(HTTPStatus.FORBIDDEN, {"error": "moderator or admin power (>= 50) required"})
-            if action == "finish" and pl < ADMIN_PL:
-                return self._json(HTTPStatus.FORBIDDEN, {"error": "admin power (>= 100) required to finish a VM job"})
+            if action in ("finish", "resize") and pl < ADMIN_PL:
+                return self._json(HTTPStatus.FORBIDDEN, {"error": f"admin power (>= 100) required to {action} a VM job"})
 
             # Only trust `net.intentiondense.pewter.job` state events authored by `@ligand` (or `@ligand-*`),
             # so a power-50 moderator cannot forge a state event binding buttons to another room's job.
@@ -553,8 +554,8 @@ def make_handler(svc: TranscribeService):
 
             lig_timeout = 15
             if target_id.startswith("swm_"):
-                if action == "finish":
-                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "swarms do not support finish"})
+                if action in ("finish", "resize"):
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": f"swarms do not support {action}"})
                 lig_verb = "end" if action == "stop" else action
                 lig_path = f"/api/swarms/{target_id}/{lig_verb}"
                 fwd_body = {"limits": payload["limits"]} if (action == "resume" and isinstance(payload.get("limits"), dict)) else {}
@@ -566,8 +567,16 @@ def make_handler(svc: TranscribeService):
                     lig_path = f"/api/sessions/{target_id}/vm/finish"
                     fwd_body = {"push": payload["push"]} if isinstance(payload.get("push"), bool) else {}
                     lig_timeout = 120
+                elif action == "resize":
+                    raw_stype = payload.get("server_type")
+                    stype = raw_stype.strip() if isinstance(raw_stype, str) else ""
+                    if not VM_SERVER_TYPE_RE.match(stype):
+                        return self._json(HTTPStatus.BAD_REQUEST, {"error": "valid server_type required (e.g. cx33, cx43, cx53)"})
+                    lig_path = f"/api/sessions/{target_id}/vm/resize"
+                    fwd_body = {"server_type": stype}
+                    lig_timeout = 300
                 else:
-                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "single sessions only support stop or finish"})
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "single sessions only support stop, finish, or resize"})
 
             lig_req = urllib.request.Request(
                 f"{svc.ligand_url}{lig_path}",
