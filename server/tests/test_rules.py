@@ -803,3 +803,44 @@ class LigandAndJobThreads(Sim):
         self.assertEqual(len(w_next), 1)
         self.assertEqual(w_next[0].get("held_before", 0), 0)
         self.assertEqual(w_next[0]["ligand"][0]["projects"], ["ligand"])
+
+    def test_waiting_job_thread_wakes_ligand_on_house_reviewer_replies_and_job_mentions(self):
+        # Human ADM starts a `#jobs` thread; coordinator finishes its turn (`state: "waiting"`) while
+        # a peer is still working, and house reviewer WEFT replies to `@job-*` without naming `@ligand`.
+        root = self.post(GEN, ADM, "@ligand:ligand build job accounts", mentions=[], to=(self.LIG, WEFT, BEE))
+        _ = self.due()
+        coord_as = f"@job-brisk-weasel{S}"
+        peer_as = f"@job-brisk-weasel-gemini{S}"
+        sender_as = f"@job{S}"
+        waiting_ev = {"event_id": "$job_wait1", "type": JOB_TYPE, "state_key": root["event_id"], "sender": self.LIG,
+                      "content": {"session_id": "ses_bw", "project": "ligand", "state": "waiting", "mxid": coord_as}}
+        for a in (self.LIG, WEFT, BEE):
+            self.sync(a, {GEN: {"state": [waiting_ev]}})
+
+        # Appservice `sender_localpart` (`@job:<server>`) and `@job-*` never self-wake `@ligand`
+        self.post(GEN, sender_as, "internal sender_localpart event", mentions=[], thread=root["event_id"], to=(self.LIG,))
+        self.assertEqual(self.jobs(self.LIG), [])
+
+        # While coordinator card is `waiting`, 6 peer turns finish with `@weft ready for review!` —
+        # must NOT be suppressed at HOP_LIMIT=3, and must clamp WEFT's carried hops to 1!
+        for k in range(6):
+            self.post(GEN, peer_as if k % 2 else coord_as, f"turn {k}", mentions=[], thread=root["event_id"], to=(self.LIG, WEFT))
+            _ = self.due()
+        self.post(GEN, coord_as, "@weft ready for review!", mentions=[WEFT], thread=root["event_id"], to=(self.LIG, WEFT))
+        by_agent = {j["agent"]: j for j in self.due()}
+        self.assertIn(WEFT, by_agent)
+        self.assertEqual(self.e.s["carry"][WEFT]["h"], 1)
+
+        # House reviewer WEFT replies `@job-brisk-weasel: looks clean, push it!` (both `m.mentions` and CLI plain text):
+        # `@ligand` wakes immediately even though ADM started the root and `state == "waiting"`!
+        self.post(GEN, WEFT, "@job-brisk-weasel: looks clean, push it!", mentions=[coord_as],
+                  thread=root["event_id"], to=(self.LIG,))
+        w_m = self.jobs(self.LIG)
+        self.assertEqual(len(w_m), 1)
+        self.assertIn("mention", w_m[0]["reasons"])
+
+        # Plain CLI `pewter post` without `m.mentions` and even without `@job-*` inside a `waiting` job thread also wakes `@ligand`!
+        self.post(GEN, BEE, "one tiny nit on line 42", mentions=None, thread=root["event_id"], to=(self.LIG,))
+        w_t = self.jobs(self.LIG)
+        self.assertEqual(len(w_t), 1)
+        self.assertIn("thread", w_t[0]["reasons"])

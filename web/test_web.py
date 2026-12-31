@@ -1782,8 +1782,8 @@ class PewterWebTests(unittest.TestCase):
                   process.exit(7);
                 }
 
-                // Replying inside the job thread with `@neon` auto-enriches `m.mentions.user_ids`!
-                const replyContent = { msgtype: 'm.text', body: 'nice gears @neon — also @job-honest-toad please check' };
+                // Replying inside the job thread with `@neon:` (trailing colon!) or `@job-honest-toad:` auto-enriches `m.mentions.user_ids`!
+                const replyContent = { msgtype: 'm.text', body: '@neon: nice gears — also @job-honest-toad: please check' };
                 const tid = window.__pewterSendThreadId(ROOM_ID, 'm.room.message', replyContent);
                 const uids = (replyContent['m.mentions'] && replyContent['m.mentions'].user_ids) || [];
                 if (

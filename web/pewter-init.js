@@ -3461,7 +3461,7 @@
     if (!roomId || !rootId || !content || typeof content.body !== 'string') return;
     var body = content.body;
     if (body.indexOf('@') === -1) return;
-    var tokenRe = /(?:^|[^\w@])@([a-z0-9._=-]{1,64})(?![\w:-])/gi;
+    var tokenRe = /(?:^|[^\w@])@([a-z0-9._=-]{1,64})(?::[a-z0-9.-]+)?(?![\w-])/gi;
     var found = Object.create(null);
     var match;
     while ((match = tokenRe.exec(body)) !== null) {

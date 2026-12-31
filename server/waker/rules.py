@@ -385,20 +385,38 @@ class Engine:
             return bool(acfg["ligand"])
         return localpart(agent) == "ligand"
 
-    def _is_job_sender(self, agent: str, sender: str | None) -> bool:
-        """True when `sender` is an appservice `@job-*` worker puppet on the same homeserver as `agent`."""
-        if not isinstance(sender, str) or not sender.startswith("@") or ":" not in sender:
-            return False
+    def _job_prefix(self, agent: str) -> str:
         acfg = self.cfg["agents"].get(agent) or {}
         prefix = acfg.get("job_prefix", "job-")
-        if not isinstance(prefix, str) or not prefix:
+        return prefix if isinstance(prefix, str) else ""
+
+    def _is_job_account(self, agent: str, uid: str | None) -> bool:
+        """True when `uid` is an appservice `@job-<slug>` worker puppet on the same homeserver as `agent`."""
+        if not isinstance(uid, str) or not uid.startswith("@") or ":" not in uid:
+            return False
+        prefix = self._job_prefix(agent)
+        if not prefix:
             return False
         agent_hs = agent.split(":", 1)[1] if ":" in agent else ""
-        sender_hs = sender.split(":", 1)[1]
-        if agent_hs and sender_hs != agent_hs:
+        uid_hs = uid.split(":", 1)[1]
+        if agent_hs and uid_hs != agent_hs:
             return False
-        lp = localpart(sender)
+        lp = localpart(uid)
         return lp.startswith(prefix) and len(lp) > len(prefix)
+
+    def _is_job_sender(self, agent: str, sender: str | None) -> bool:
+        """True when `sender` is `@job:<server>` (`sender_localpart`) or any `@job-*:<server>` worker puppet."""
+        if self._is_job_account(agent, sender):
+            return True
+        if not isinstance(sender, str) or not sender.startswith("@") or ":" not in sender:
+            return False
+        prefix = self._job_prefix(agent).rstrip("-")
+        if not prefix:
+            return False
+        agent_hs = agent.split(":", 1)[1] if ":" in agent else ""
+        if agent_hs and sender.split(":", 1)[1] != agent_hs:
+            return False
+        return localpart(sender) == prefix
 
     def _hops(self, room, ev) -> int:
         """Memoised per event, so every agent's sync of the same event agrees."""
@@ -407,7 +425,7 @@ class Engine:
             return self.s["ev_hops"][eid]
         rel = ev.get("content", {}).get("m.relates_to") or {}
         scope = room + "|" + (rel.get("event_id", "") if rel.get("rel_type") == "m.thread" else "")
-        in_running_job = (self.s["jobs"].get(scope) or {}).get("state") == "running"
+        in_active_job = (self.s["jobs"].get(scope) or {}).get("state") in ("running", "waiting")
         sender = ev["sender"]
         raw_prev = self.s["hops"].get(scope)
         if isinstance(raw_prev, dict) and raw_prev.get("at", -1e18) > self._now - ROOM_HOP_S:
@@ -419,11 +437,11 @@ class Engine:
         else:
             carried = self.s["carry"].get(sender)
             if carried and carried["at"] > self._now - CARRY_S:
-                # Inside an active job thread, don't let cross-thread carry inflate internal hops,
-                # while outside that job thread carry still blocks escape >= HOP_LIMIT (containment).
-                if in_running_job and carried.get("scope") == scope:
+                # Inside an active job thread (running or waiting while peers work), don't let cross-thread
+                # carry inflate internal hops, while outside that job thread carry blocks escape >= HOP_LIMIT.
+                if in_active_job and carried.get("scope") == scope:
                     fresh = carried["h"]
-                elif in_running_job:
+                elif in_active_job:
                     fresh = min(carried["h"], prev_h)
                 else:
                     fresh = carried["h"]
@@ -471,7 +489,7 @@ class Engine:
         if isinstance(tracked_entry, (int, float)):
             tracked_entry = {"projects": [], "at": float(tracked_entry)}
         tracked_lig_thread = bool(tracked_entry and tracked_entry.get("at", -1e18) > now - THREAD_S)
-        bypass_cursor = bool(spawns) or (is_lig and (bool(job_info) or tracked_lig_thread))
+        bypass_cursor = bool(spawns) or (is_lig and (bool(job_info) or tracked_lig_thread or (countable and self._mentions(agent, c))))
         if (not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room)
                 or (not bypass_cursor and self._latch_until_read(agent) and A["woken"].get(room, 0) > A["read"].get(room, 0))):
             return
@@ -494,7 +512,7 @@ class Engine:
             or A.get("roots", {}).get(thread, -1e18) > now - THREAD_S
         ):
             why.append("thread")             # a person answering in my thread, or any reply (incl. @ligand) under a thread I started
-        if is_lig and thread and job_info and job_info.get("state") == "running" and "thread" not in why and "mention" not in why:
+        if is_lig and thread and job_info and job_info.get("state") in ("running", "waiting") and "thread" not in why and "mention" not in why:
             why.append("thread")
         if setting == "humans" and self.is_human(sender) and not dm:
             why.append("channel")
@@ -523,9 +541,10 @@ class Engine:
             item["ligand"] = {"projects": spawns, "allowed": ligand_spawn_allowed(self.power(room, sender)),
                               "room": room, "event_id": eid, "sender": sender, "thread": thread_root}
         # this message woke (or would wake) the agent: its next post anywhere continues the chain. Internal
-        # @job-* crew turns inside a running job thread count as 1 agent hop onto woken house reviewers
-        # (@weft/@mica) so multi-peer crew runs don't poison the reviewer's cross-room hop budget.
-        if thread and job_info and job_info.get("state") == "running" and self._is_job_sender(agent, sender):
+        # @job-* crew turns inside an active (running/waiting) job thread count as 1 agent hop onto woken
+        # house reviewers (@weft/@mica) so multi-peer crew runs don't poison the reviewer's cross-room hop budget.
+        in_active_job = bool(thread and job_info and job_info.get("state") in ("running", "waiting"))
+        if in_active_job and self._is_job_sender(agent, sender):
             self.s["carry"][agent] = {"h": min(hops, 1), "at": now, "scope": None}
         else:
             self.s["carry"][agent] = {"h": hops, "at": now, "scope": job_scope}
@@ -535,7 +554,7 @@ class Engine:
             and sender_carry.get("scope") != job_scope and sender_carry.get("scope") in self.s["jobs"]
         )
         if thread and job_info:
-            hop_cap = JOB_HOP_LIMIT if job_info.get("state") == "running" else HOP_LIMIT
+            hop_cap = JOB_HOP_LIMIT if in_active_job else HOP_LIMIT
         elif "mention" in why and not from_other_job:
             hop_cap = MENTION_HOP_LIMIT
         else:
@@ -561,9 +580,16 @@ class Engine:
     def _mentions(self, agent, c) -> bool:
         m = c.get("m.mentions")
         if isinstance(m, dict):             # intentional mentions (spec v1.7): trust only these
-            return agent in (m.get("user_ids") or [])
+            uids = [u for u in (m.get("user_ids") or []) if isinstance(u, str)]
+            if agent in uids:
+                return True
+            return self._is_ligand_agent(agent) and any(self._is_job_account(agent, u) for u in uids)
         body = c.get("body", "")
-        return agent in body or re.search(r"(?<![\w@])@" + re.escape(localpart(agent)) + r"(?![\w-])", body) is not None
+        if agent in body or re.search(r"(?<![\w@])@" + re.escape(localpart(agent)) + r"(?![\w-])", body) is not None:
+            return True
+        if self._is_ligand_agent(agent) and (prefix := self._job_prefix(agent)):
+            return re.search(r"(?<![\w@])@" + re.escape(prefix) + r"[a-z0-9._=-]+(?![\w-])", body, re.I) is not None
+        return False
 
     def _room_mention(self, c) -> bool:
         m = c.get("m.mentions")
