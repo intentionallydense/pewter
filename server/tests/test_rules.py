@@ -148,6 +148,12 @@ class Policy(Sim):
         self.mark_read(BEE, LAB, last)
         self.post(LAB, ADM, "reply there", thread=last["event_id"])
         self.assertEqual(self.jobs(BEE, settle=10), [])
+        # A thread I started (posted the root message of) also wakes me on human replies!
+        my_root = self.post(LAB, BEE, "@ligand:ligand started by bee")
+        self.mark_read(BEE, LAB, my_root)
+        self.post(LAB, ADM, "is this machine still up?", thread=my_root["event_id"])
+        [j_root] = self.jobs(BEE, settle=10)
+        self.assertIn("thread", j_root["reasons"])
 
     def test_never_wakes_on_edits_reactions_notices_own(self):
         e = self.post(GEN, ADM, "@bee typo", mentions=[BEE])

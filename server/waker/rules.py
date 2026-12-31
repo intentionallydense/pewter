@@ -434,8 +434,8 @@ class Engine:
         thread = room + "|" + rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else None
         job_scope = room + "|" + thread_root
         if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
-            if countable and thread:        # remember threads the agent has posted in (a human reply there is personal)
-                A.setdefault("threads", {})[thread] = now
+            if countable:                   # remember threads the agent started (job_scope) or posted in (thread)
+                A.setdefault("threads", {})[job_scope] = now
             return
         if initial:
             A["read"][room] = max(A["read"].get(room, 0), i)
