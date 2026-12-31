@@ -1816,6 +1816,7 @@
   var roomThreadsCache = new Map(); // roomId -> { items, pinnedSet, pinnedIds, replyToRoot, fetchedAt }
   var roomThreadsInflight = new Map();
   var roomJobsCache = new Map(); // roomId -> Map<rootId, jobContent>
+  var roomJobsStateSynced = new Set(); // roomId (one-time /state scan for unpinned #jobs roots)
   var roomJobsOptimistic = new Map(); // roomId + '|' + rootId -> { patch, expiresAt }
   var roomJobsInflight = new Set();
   var roomJobsActionInflight = new Map(); // roomId + '|' + rootId
@@ -1991,6 +1992,11 @@
         'max-width:100%;margin:.125rem 0 0;font-size:.75rem;line-height:1rem;font-weight:600;opacity:.75;}',
       '.pewter-timeline-chip:hover,.pewter-timeline-chip:focus-visible{opacity:1;color:var(--pt-primary);}',
       '.pewter-tl-outdent{margin-left:3rem;}',
+      '.pt-ligand-tag{display:inline-flex;align-items:center;gap:.25rem;height:1.125rem;padding:0 .4375rem;' +
+        'margin-left:.375rem;border-radius:9999px;background:var(--pt-sv);color:var(--pt-on-sv);' +
+        'box-shadow:inset 0 0 0 1px var(--pt-sv-line);font-family:var(--pt-mono);font-size:.6875rem;' +
+        'line-height:1.125rem;font-weight:500;vertical-align:middle;white-space:nowrap;}',
+      '.pt-ligand-tag[data-compact="1"]{display:inline-flex;align-self:flex-start;margin:.125rem 0 .1875rem 0;}',
 
       /* --- native channel-layout thread header (`[data-pewter-topbar-slot]`) */
       '.pt-topbar-wrap{display:flex;flex-direction:column;background:var(--pt-surface);color:var(--pt-on-surface);}',
@@ -2739,6 +2745,56 @@
       });
   }
 
+  function knownJobRootIds(roomId) {
+    if (!roomId) return [];
+    var ids = [];
+    var seen = new Set();
+    var rm = roomJobsCache.get(roomId);
+    if (rm) {
+      rm.forEach(function (val, key) {
+        if (
+          typeof key === 'string' &&
+          key.charAt(0) === '$' &&
+          val &&
+          typeof val === 'object' &&
+          Object.keys(val).length > 0 &&
+          !seen.has(key)
+        ) {
+          seen.add(key);
+          ids.push(key);
+        }
+      });
+    }
+    var cli = window.__pewterMatrixClient;
+    var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
+    if (room && room.currentState && typeof room.currentState.getStateEvents === 'function') {
+      var stList = room.currentState.getStateEvents(JOB_STATE_TYPE);
+      if (Array.isArray(stList)) {
+        for (var i = 0; i < stList.length; i += 1) {
+          var stEv = stList[i];
+          var sk = stEv && (typeof stEv.getStateKey === 'function' ? stEv.getStateKey() : stEv.state_key);
+          var stSender = stEv && (typeof stEv.getSender === 'function' ? stEv.getSender() : stEv.sender);
+          var stContent =
+            stEv &&
+            (!stSender || isLigandMemberId(stSender)) &&
+            (typeof stEv.getContent === 'function' ? stEv.getContent() : stEv.content);
+          if (
+            typeof sk === 'string' &&
+            sk.charAt(0) === '$' &&
+            stContent &&
+            typeof stContent === 'object' &&
+            Object.keys(stContent).length > 0 &&
+            !seen.has(sk)
+          ) {
+            seen.add(sk);
+            ids.push(sk);
+          }
+        }
+      }
+    }
+    return ids;
+  }
+
   function fetchRoomThreads(roomId, force) {
     if (!roomId || !storedAccessToken()) return Promise.resolve(null);
     var cached = roomThreadsCache.get(roomId);
@@ -2763,7 +2819,33 @@
       return { pinned: [] };
     });
 
-    var p = Promise.all([threadsP, pinsP])
+    var jobsStateP =
+      !roomJobsStateSynced.has(roomId) && isJobsRoom(roomId)
+        ? mxFetchJson('/_matrix/client/v3/rooms/' + encodeURIComponent(roomId) + '/state')
+            .then(function (arr) {
+              if (Array.isArray(arr)) {
+                roomJobsStateSynced.add(roomId);
+                for (var sIdx = 0; sIdx < arr.length; sIdx += 1) {
+                  var sev = arr[sIdx];
+                  if (
+                    sev &&
+                    sev.type === JOB_STATE_TYPE &&
+                    typeof sev.state_key === 'string' &&
+                    sev.state_key.charAt(0) === '$' &&
+                    (!sev.sender || isLigandMemberId(sev.sender))
+                  ) {
+                    rememberJobState(roomId, sev.state_key, sev.content || null);
+                  }
+                }
+              }
+              return null;
+            })
+            .catch(function () {
+              return null;
+            })
+        : Promise.resolve(null);
+
+    var p = Promise.all([threadsP, pinsP, jobsStateP])
       .then(function (pair) {
         var chunk = Array.isArray(pair[0] && pair[0].chunk) ? pair[0].chunk : [];
         var pinnedIds = Array.isArray(pair[1] && pair[1].pinned)
@@ -2782,7 +2864,14 @@
           byId.set(ev.event_id, ev);
         }
 
-        var missingPins = pinnedIds.filter(function (eid) {
+        var extraRootIds = pinnedIds.slice();
+        var jobRootIds = knownJobRootIds(roomId);
+        for (var kIdx = 0; kIdx < jobRootIds.length; kIdx += 1) {
+          if (extraRootIds.indexOf(jobRootIds[kIdx]) === -1) {
+            extraRootIds.push(jobRootIds[kIdx]);
+          }
+        }
+        var missingPins = extraRootIds.filter(function (eid) {
           return !byId.has(eid);
         });
 
@@ -2839,8 +2928,11 @@
             if (latestEv && latestEv.event_id) {
               replyToRoot.set(latestEv.event_id, eid);
             }
-            var latestTs = Number(
-              (latestEv && latestEv.origin_server_ts) || rootEv.origin_server_ts || 0
+            var jobSt = getJobStateForThread(roomId, eid);
+            var jobTs = jobSt ? Number(jobSt.updated_at || jobSt.started_at || 0) * 1000 : 0;
+            var latestTs = Math.max(
+              Number((latestEv && latestEv.origin_server_ts) || rootEv.origin_server_ts || 0),
+              jobTs
             );
             var latestSender = (latestEv && latestEv.sender) || rootEv.sender || '';
             if (seedInitialSeen && latestTs > 0) {
@@ -2851,6 +2943,7 @@
               roomId: roomId,
               title: extractThreadTitle(rootEv),
               count: count,
+              hasJob: Boolean(jobSt),
               pinned: pinnedSet.has(eid),
               pinOrder: pinnedIds.indexOf(eid),
               rootTs: Number(rootEv.origin_server_ts || 0),
@@ -2866,13 +2959,16 @@
             } catch (_e) {}
           }
 
+          var inJobsRoom = isJobsRoom(roomId);
           items.sort(function (a, b) {
-            if (a.count > 0 !== b.count > 0) return a.count > 0 ? -1 : 1;
+            var aActive = inJobsRoom || a.hasJob || a.count > 0;
+            var bActive = inJobsRoom || b.hasJob || b.count > 0;
+            if (aActive !== bActive) return aActive ? -1 : 1;
             if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs;
             if (a.pinned && b.pinned && a.pinOrder !== b.pinOrder) {
               return a.pinOrder - b.pinOrder;
             }
-            return a.rootTs - b.rootTs;
+            return b.rootTs - a.rootTs;
           });
 
           var record = {
@@ -2960,6 +3056,9 @@
           jobsTouched = true;
           roomDirty = true;
         } else if (ev.type === 'm.room.message' && ev.content) {
+          if (ev.event_id && ev.content['net.intentiondense.ligand'] && (!ev.sender || isLigandMemberId(ev.sender))) {
+            eventByIdCache.set(rid + '|' + ev.event_id, ev);
+          }
           var rel = ev.content['m.relates_to'];
           if (rel && rel.rel_type === 'm.thread' && rel.event_id) {
             roomDirty = true;
@@ -5810,6 +5909,38 @@
     return null;
   }
 
+  function resolveMessageLigandMeta(roomId, eventId) {
+    if (!roomId || !eventId) return null;
+    var raw = eventByIdCache.get(roomId + '|' + eventId) || null;
+    var sender = raw && raw.sender;
+    var content = raw && raw.content;
+    if (!content) {
+      var cli = window.__pewterMatrixClient;
+      var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
+      var mxEv = room && typeof room.findEventById === 'function' ? room.findEventById(eventId) : null;
+      if (!mxEv && room && threadUiState.open && threadUiState.rootId && typeof room.getThread === 'function') {
+        var th = room.getThread(threadUiState.rootId);
+        if (th && typeof th.findEventById === 'function') mxEv = th.findEventById(eventId);
+      }
+      if (mxEv) {
+        sender = typeof mxEv.getSender === 'function' ? mxEv.getSender() : mxEv.sender;
+        content = typeof mxEv.getContent === 'function' ? mxEv.getContent() : mxEv.content;
+      }
+    }
+    if (sender && !isLigandMemberId(sender)) return null;
+    var lig = content && content['net.intentiondense.ligand'];
+    if (!lig || typeof lig !== 'object') return null;
+    var handle = typeof lig.handle === 'string' ? lig.handle.trim() : '';
+    var model = typeof lig.model === 'string' ? lig.model.trim() : '';
+    if (!handle && !model) return null;
+    return {
+      handle: handle,
+      model: model,
+      session: typeof lig.session === 'string' ? lig.session.trim() : '',
+      label: handle && model ? handle + ' · ' + model : handle || model,
+    };
+  }
+
   function findMessageContentColumn(msgEl) {
     var cands = msgEl.querySelectorAll('div[style*="max-width: 100%"]');
     for (var i = 0; i < cands.length; i += 1) {
@@ -5913,10 +6044,48 @@
         );
 
         var msgNodes = document.querySelectorAll('[data-message-id]');
+        var prevLigandSig = '';
         for (var m = 0; m < msgNodes.length; m += 1) {
           (function (msgEl) {
             var mid = msgEl.getAttribute('data-message-id');
             if (!mid) return;
+
+            // Render per-peer / per-session `handle · model` chip on @ligand posts (including compact grouped rows when peer changes).
+            var ligMeta = resolveMessageLigandMeta(roomId, mid);
+            var existingLigTag = msgEl.querySelector('[data-pewter-ligand-meta]');
+            if (!ligMeta) {
+              prevLigandSig = '';
+              if (existingLigTag) existingLigTag.remove();
+            } else {
+              var ligSig = (ligMeta.handle || '') + '|' + (ligMeta.model || '');
+              var timeEl = msgEl.querySelector('time');
+              var hdrHost = timeEl && timeEl.parentNode ? timeEl.parentNode : null;
+              var needTag = Boolean(hdrHost) || ligSig !== prevLigandSig;
+              prevLigandSig = ligSig;
+              if (!needTag) {
+                if (existingLigTag) existingLigTag.remove();
+              } else {
+                var fullLigSig = (hdrHost ? 'hdr:' : 'cmp:') + ligMeta.label;
+                if (!existingLigTag || existingLigTag.dataset.pewterSig !== fullLigSig) {
+                  if (existingLigTag) existingLigTag.remove();
+                  var ligTag = document.createElement('span');
+                  ligTag.className = 'pt-ligand-tag';
+                  ligTag.setAttribute('data-pewter-ui', '1');
+                  ligTag.setAttribute('data-pewter-ligand-meta', '1');
+                  if (!hdrHost) ligTag.setAttribute('data-compact', '1');
+                  ligTag.dataset.pewterSig = fullLigSig;
+                  ligTag.textContent = ligMeta.label;
+                  if (ligMeta.session) ligTag.title = ligMeta.label + ' (' + ligMeta.session + ')';
+                  if (hdrHost) {
+                    hdrHost.appendChild(ligTag);
+                  } else {
+                    var cMount = findMessageContentColumn(msgEl) || msgEl;
+                    cMount.insertBefore(ligTag, cMount.firstChild);
+                  }
+                }
+              }
+            }
+
             var existingBadge = msgEl.querySelector('[data-pewter-msg-thread]');
 
             // Inside an open thread's native timeline, don't repeat the "N replies" pill under its root.

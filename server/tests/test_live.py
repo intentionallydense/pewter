@@ -121,6 +121,47 @@ class WakerService(Live):
             cfg["directory_room"] = "#nope:" + SERVER
             self.assertIsNone(Waker(cfg).engine.directory)
 
+    def test_slow_sink_does_not_block_other_agents(self):
+        gate = Path(self.tmp.name) / "release"
+        slow_log = Path(self.tmp.name) / "slow.log"
+        slow_py = Path(self.tmp.name) / "slow_sink.py"
+        slow_py.write_text(
+            "import pathlib, sys, time\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "pathlib.Path(sys.argv[2]).write_text('started')\n"
+            "end = time.monotonic() + 5.0\n"
+            "while not p.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.05)\n"
+        )
+        cfg = {"homeserver": self.url, "state_file": str(Path(self.tmp.name) / "nb.json"),
+               "humans": [self.adm], "debounce_s": 0.15,
+               "agents": {self.weft: {"token_env": "T_WEFT",
+                                      "sink": {"type": "command", "argv": [sys.executable, str(slow_py), str(gate), str(slow_log)]}},
+                          self.bee: {"token_env": "T_BEE", "sink": {"type": "print"}}}}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"T_WEFT": self.tweft, "T_BEE": self.tbee}):
+            w = Waker(cfg, out=out)
+        t = threading.Thread(target=w.run, kwargs={"tick_s": 0.05, "timeout_ms": 300}, daemon=True)
+        t.start()
+        try:
+            time.sleep(0.8)
+            self.F.say(self.gen, self.adm, "@weft boot vm", **{"m.mentions": {"user_ids": [self.weft]}})
+            end = time.monotonic() + 4
+            while time.monotonic() < end and not slow_log.exists():
+                time.sleep(0.05)
+            self.assertTrue(slow_log.exists())
+            # While weft's sink is blocked (e.g. a 60s VM boot), bee still gets woken right away!
+            self.F.say(self.gen, self.adm, "@bee urgent ping", **{"m.mentions": {"user_ids": [self.bee]}})
+            end2 = time.monotonic() + 2.0
+            while time.monotonic() < end2 and "bee" not in out.getvalue():
+                time.sleep(0.05)
+            self.assertIn("bee", out.getvalue())
+            gate.write_text("ok")
+        finally:
+            gate.write_text("ok")
+            w.stop()
+            t.join(5)
+
     def test_reading_before_debounce_cancels(self):
         cfg = {"homeserver": self.url, "state_file": str(Path(self.tmp.name) / "s.json"), "humans": [self.adm],
                "debounce_s": 1.5, "agents": {self.bee: {"token_env": "T_BEE", "sink": {"type": "print"}}}}
@@ -244,6 +285,51 @@ class CLI(Live):
         out = self.cli(self.tbee, "search", "zebra", "--room", "general")
         self.assertIn("zebra crossing", out)
         self.assertEqual(self.F.searches[-1]["search_categories"]["room_events"]["filter"]["rooms"], [self.gen])
+
+    def test_post_job_selector_flags_and_autopin(self):
+        last_msg = lambda: next(e for e in reversed(self.F.rooms[self.gen]["events"]) if e["type"] == "m.room.message")
+        out = self.cli(self.tweft, "post", "general", "@ligand:ligand Research Sauers repo",
+                       "--vm", "--size", "cx33", "--backend", "cc", "--model", "claude-opus-5-6")
+        eid = out.split()[-1]
+        ev = last_msg()
+        self.assertEqual(ev["event_id"], eid)
+        self.assertEqual(ev["content"]["body"], "@ligand:ligand cc Research Sauers repo")
+        self.assertIn("@ligand:ligand cc Research Sauers repo", ev["content"]["formatted_body"])
+        self.assertIs(ev["content"]["net.intentiondense.pewter.vm"], True)
+        self.assertEqual(ev["content"]["net.intentiondense.pewter.vm_size"], "cx33")
+        self.assertEqual(ev["content"]["net.intentiondense.pewter.model"], "claude-opus-5-6")
+        pins = self.F.rooms[self.gen]["state"][("m.room.pinned_events", "")]["content"]["pinned"]
+        self.assertIn(eid, pins)
+
+        # --size implies --vm, and matching backend word already present isn't duplicated
+        out2 = self.cli(self.tadm, "post", "general", "@ligand:ligand claude-code second run", "--size", "cx43")
+        eid2 = out2.split()[-1]
+        ev2 = last_msg()
+        self.assertEqual(ev2["event_id"], eid2)
+        self.assertEqual(ev2["content"]["body"], "@ligand:ligand claude-code second run")
+        self.assertIs(ev2["content"]["net.intentiondense.pewter.vm"], True)
+        self.assertEqual(ev2["content"]["net.intentiondense.pewter.vm_size"], "cx43")
+
+        # --folder works and conflicts cleanly with --vm / --thread / missing @ligand:<project>
+        self.cli(self.tadm, "post", "general", "@ligand:ligand audit folder", "--folder", "src/sub", "--backend", "native")
+        ev3 = last_msg()
+        self.assertEqual(ev3["content"]["net.intentiondense.pewter.folder"], "src/sub")
+        self.assertEqual(ev3["content"]["body"], "@ligand:ligand native audit folder")
+
+        # net.intentiondense.ligand {handle, model} shows in `pewter read` / `pewter inbox`
+        self.F.say(self.gen, self.adm, "peer report",
+                   **{"net.intentiondense.ligand": {"handle": "scout", "model": "claude-opus-5-6"}})
+        shown = self.cli(self.tbee, "read", "general", "--limit", "1")
+        self.assertIn("[scout · claude-opus-5-6]", shown)
+
+        for bad in (
+            ("post", "general", "missing mention", "--vm"),
+            ("post", "general", "@ligand:ligand both", "--vm", "--folder", "src"),
+            ("post", "general", "@ligand:ligand agy clash", "--backend", "cc"),
+            ("post", "general", "@ligand:ligand in thread", "--thread", eid, "--vm"),
+        ):
+            with self.assertRaises(SystemExit):
+                self.cli(self.tadm, *bad)
 
     def test_single_file_runs_standalone(self):
         """Copied alone to an empty directory, the CLI still runs (no imports from this repo)."""

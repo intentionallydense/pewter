@@ -54,6 +54,8 @@ class Waker:
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.retry: list[tuple[float, int, dict]] = []
+        self._delivering: set[str] = set()
+        self._delivery_threads: list[threading.Thread] = []
         self.clients = {a: Matrix(config["homeserver"], token_for(c)) for a, c in config["agents"].items()}
         d = config.get("directory_room")
         if d and not d.startswith("!") and self.clients:
@@ -99,10 +101,24 @@ class Waker:
                 self.stopping.wait(backoff)
                 backoff = min(backoff * 2, 60)
 
-    def tick(self):
+    def _deliver_one(self, job: dict, n: int) -> None:
+        agent = job["agent"]
+        try:
+            deliver(self.cfg["agents"][agent].get("sink", {"type": "print"}), job, self.out)
+        except SinkError as e:
+            print(f"waker: sink for {agent}: {e}", file=sys.stderr, flush=True)
+            if n + 1 < RETRIES:
+                with self.lock:
+                    self.retry.append((self.clock() + 30 * (n + 1), n + 1, job))
+        finally:
+            with self.lock:
+                self._delivering.discard(agent)
+
+    def tick(self, async_deliver: bool = False):
         now = self.clock()
         with self.lock:
             candidates = self.engine.due_candidates(now)
+            in_flight = set(self._delivering)
 
         ready_agents: set[str] = set()
         fresh_markers: list[tuple[str, str, str]] = []
@@ -110,7 +126,7 @@ class Waker:
 
         for agent, rooms in candidates:
             sink_cfg = self.cfg["agents"][agent].get("sink", {"type": "print"})
-            if is_busy(sink_cfg):
+            if agent in in_flight or is_busy(sink_cfg):
                 with self.lock:
                     if self.engine.defer_busy(agent, self.clock()):
                         dirty = True
@@ -130,6 +146,7 @@ class Waker:
 
         now = self.clock()
         with self.lock:
+            ready_agents -= self._delivering
             for agent, r, eid in fresh_markers:
                 if self.engine.has_indexed_event(r, eid):
                     self.engine._read(agent, r, eid)
@@ -139,26 +156,43 @@ class Waker:
             jobs = [(j, 0) for j in self.engine.due(now, agents=ready_agents)] if ready_agents else []
             if jobs or dirty:
                 self.save()
+            due_retries = []
+            keep_retries = []
+            for t, n, j in self.retry:
+                if t <= now and j["agent"] not in self._delivering and all(x["agent"] != j["agent"] for x, _ in jobs):
+                    due_retries.append((j, n))
+                else:
+                    keep_retries.append((t, n, j))
+            self.retry = keep_retries
+            jobs += due_retries
+            if async_deliver and jobs:
+                self._delivery_threads = [dt for dt in self._delivery_threads if dt.is_alive()]
+                for job, _ in jobs:
+                    self._delivering.add(job["agent"])
 
-        jobs += [(j, n) for t, n, j in self.retry if t <= now]
-        self.retry = [r for r in self.retry if r[0] > now]
-        for job, n in jobs:
-            try:
-                deliver(self.cfg["agents"][job["agent"]].get("sink", {"type": "print"}), job, self.out)
-            except SinkError as e:
-                print(f"waker: sink for {job['agent']}: {e}", file=sys.stderr, flush=True)
-                if n + 1 < RETRIES:
-                    self.retry.append((now + 30 * (n + 1), n + 1, job))
+        if async_deliver:
+            for job, n in jobs:
+                dt = threading.Thread(target=self._deliver_one, args=(job, n), daemon=True)
+                with self.lock:
+                    self._delivery_threads.append(dt)
+                dt.start()
+        else:
+            for job, n in jobs:
+                self._deliver_one(job, n)
 
     def run(self, tick_s: float = 0.5, timeout_ms: int = 30000):
         threads = [threading.Thread(target=self.sync_loop, args=(a, timeout_ms), daemon=True) for a in self.clients]
         for t in threads:
             t.start()
         while not self.stopping.is_set():
-            self.tick()
+            self.tick(async_deliver=True)
             self.stopping.wait(tick_s)
         for t in threads:           # let in-flight syncs finish (bounded by timeout_ms) before state goes away
             t.join(timeout_ms / 1000 + 5)
+        with self.lock:
+            inflight_deliveries = list(self._delivery_threads)
+        for dt in inflight_deliveries:
+            dt.join(5)
 
     def stop(self):
         self.stopping.set()

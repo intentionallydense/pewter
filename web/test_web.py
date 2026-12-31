@@ -1407,6 +1407,243 @@ class PewterWebTests(unittest.TestCase):
         self.assertIn("NATIVE_THREADS_AND_JOBS_UI_OK", res.stdout)
 
     @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
+    def test_unpinned_cli_job_discovered_from_state_and_sorted_above_older_threads(self):
+        init_path = Path(__file__).resolve().parent / "pewter-init.js"
+        script = r"""
+          const fs = require('fs');
+          const code = fs.readFileSync(__INIT_PATH__, 'utf8');
+          global.window = global;
+          window.location = { origin: 'https://pewter.intentiondense.net', host: 'pewter.intentiondense.net', pathname: '/home/%23jobs%3Apewter.intentiondense.net/' };
+          const ROOM_ID = '!jobs_room:pewter.intentiondense.net';
+          const store = new Map([
+            ['cinny_access_token', 'tok_jobs'],
+            ['cinny_user_id', '@sylvia:pewter.intentiondense.net'],
+            ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+          ]);
+          window.localStorage = {
+            get length() { return store.size; },
+            key: (i) => Array.from(store.keys())[i],
+            getItem: (k) => store.has(k) ? store.get(k) : null,
+            setItem: (k, v) => store.set(k, String(v)),
+            removeItem: (k) => store.delete(k),
+          };
+          window.addEventListener = () => {};
+          window.removeEventListener = () => {};
+          window.dispatchEvent = () => {};
+          window.history = { pushState() {}, replaceState() {} };
+          window.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+          window.getComputedStyle = () => ({ display: 'block', flexDirection: 'row' });
+          window.MutationObserver = class { observe() {} };
+          window.DOMParser = class { parseFromString() { return { body: { firstElementChild: { childNodes: [] }, childNodes: [] } }; } };
+          window.__pewterMatrixClient = {
+            getRoom: (rid) => rid === ROOM_ID ? {
+              roomId: ROOM_ID,
+              name: 'jobs',
+              getCanonicalAlias: () => '#jobs:pewter.intentiondense.net',
+              getJoinedMembers: () => [{ userId: '@sylvia:pewter.intentiondense.net' }, { userId: '@ligand:pewter.intentiondense.net' }],
+              currentState: { getStateEvents: () => [] },
+            } : null,
+          };
+          window.fetch = async (url) => {
+            if (url.includes('/directory/room/')) return { ok: true, status: 200, json: async () => ({ room_id: ROOM_ID }) };
+            if (url.includes('/joined_members')) return { ok: true, status: 200, json: async () => ({ joined: { '@sylvia:pewter.intentiondense.net': {}, '@ligand:pewter.intentiondense.net': {} } }) };
+            if (url.includes('/threads')) {
+              return {
+                ok: true, status: 200,
+                json: async () => ({
+                  chunk: [{
+                    event_id: '$olderReplied', sender: '@sylvia:pewter.intentiondense.net', origin_server_ts: 1000, type: 'm.room.message',
+                    content: { msgtype: 'm.text', body: '@ligand:ligand Old job with replies' },
+                    unsigned: { 'm.relations': { 'm.thread': { count: 4, latest_event: { event_id: '$r4', origin_server_ts: 4000, sender: '@ligand:pewter.intentiondense.net' } } } }
+                  }]
+                })
+              };
+            }
+            if (url.includes('/state/m.room.pinned_events')) {
+              return { ok: true, status: 200, json: async () => ({ pinned: ['$olderReplied'] }) };
+            }
+            if (url.endsWith('/state')) {
+              return {
+                ok: true, status: 200,
+                json: async () => ([{
+                  type: 'net.intentiondense.pewter.job',
+                  state_key: '$cliUnpinned0Reply',
+                  sender: '@ligand:pewter.intentiondense.net',
+                  content: { session_id: 'ses_cli1', project: 'ligand', backend: 'claude-code', model: 'claude-opus-5-6', state: 'running', started_at: 9, updated_at: 9 }
+                }])
+              };
+            }
+            if (url.includes('/event/%24cliUnpinned0Reply')) {
+              return {
+                ok: true, status: 200,
+                json: async () => ({
+                  event_id: '$cliUnpinned0Reply', sender: '@weft:pewter.intentiondense.net', origin_server_ts: 8500, type: 'm.room.message',
+                  content: { msgtype: 'm.text', body: '@ligand:ligand cc Research Sauers vs ATG' }
+                })
+              };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+          };
+          const mkText = (t) => ({ nodeType: 3, textContent: String(t || '') });
+          function matchesSel(el, sel, scopeRoot) {
+            if (!el || el.nodeType !== 1) return false;
+            sel = sel.trim();
+            if (sel.startsWith(':scope >')) {
+              if (el.parentElement !== scopeRoot) return false;
+              sel = sel.slice(8).trim();
+            }
+            if (sel.startsWith('#')) return el.id === sel.slice(1);
+            if (sel.startsWith('.')) return (el.className || '').split(/\s+/).includes(sel.slice(1));
+            const tagAttrM = sel.match(/^([A-Za-z0-9-]+)?\[([A-Za-z0-9_:-]+)(?:="([^"]*)")?\]$/);
+            if (tagAttrM) {
+              if (tagAttrM[1] && el.tagName !== tagAttrM[1].toUpperCase()) return false;
+              if (!el.hasAttribute(tagAttrM[2])) return false;
+              return tagAttrM[3] === undefined ? true : el.getAttribute(tagAttrM[2]) === tagAttrM[3];
+            }
+            return el.tagName === sel.toUpperCase();
+          }
+          const mkEl = (tag) => {
+            const el = {
+              tagName: tag.toUpperCase(),
+              nodeType: 1,
+              id: '',
+              className: '',
+              children: [],
+              childNodes: [],
+              listeners: {},
+              style: { setProperty() {} },
+              dataset: {},
+              classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+              attributes: new Map(),
+              setAttribute(k, v) { if (k === 'id') this.id = String(v); if (k === 'class') this.className = String(v); this.attributes.set(k, String(v)); },
+              getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; },
+              removeAttribute(k) { this.attributes.delete(k); },
+              hasAttribute(k) { return this.attributes.has(k); },
+              appendChild(c) { if (!c) return c; c.parentElement = this; c.parentNode = this; this.childNodes.push(c); if (c.nodeType === 1) this.children.push(c); return c; },
+              insertBefore(c) { return this.appendChild(c); },
+              replaceChild(n, o) {
+                const ci = this.children.indexOf(o);
+                if (ci >= 0) this.children[ci] = n;
+                const ni = this.childNodes.indexOf(o);
+                if (ni >= 0) this.childNodes[ni] = n;
+                n.parentElement = this; n.parentNode = this;
+              },
+              removeChild(c) { this.children = this.children.filter(x => x !== c); this.childNodes = this.childNodes.filter(x => x !== c); },
+              remove() { if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); },
+              contains(target) { let cur = target; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; },
+              closest(sel) { let cur = this; while (cur && cur.nodeType === 1) { if (matchesSel(cur, sel, cur.parentElement)) return cur; cur = cur.parentElement; } return null; },
+              addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+              querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+              querySelectorAll(sel) {
+                const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+                const out = [];
+                const walk = (n) => {
+                  for (const c of n.children || []) {
+                    if (parts.some(p => matchesSel(c, p, this))) out.push(c);
+                    walk(c);
+                  }
+                };
+                walk(this);
+                return out;
+              },
+              get firstElementChild() { return this.children[0] || null; },
+              get lastElementChild() { return this.children[this.children.length - 1] || null; },
+              get firstChild() { return this.childNodes[0] || null; },
+              set textContent(v) { this.children = []; this.childNodes = [mkText(v)]; },
+              get textContent() { return this.childNodes.map(c => c.textContent || '').join(''); },
+              set innerHTML(h) { this.children = []; this.childNodes = []; if (h) this.childNodes.push(mkText(String(h).replace(/<[^>]+>/g, ''))); },
+              get innerHTML() { return ''; },
+            };
+            return el;
+          };
+          const qa = mkEl('div');
+          qa.setAttribute('data-index', '0');
+          const anchor = mkEl('a');
+          anchor.setAttribute('href', '/home/%23jobs%3Apewter.intentiondense.net');
+          anchor.textContent = 'jobs';
+          qa.appendChild(anchor);
+          const listSlot = mkEl('div');
+          listSlot.setAttribute('data-pewter-list-slot', ROOM_ID);
+          const body = mkEl('body');
+          body.appendChild(qa);
+          body.appendChild(listSlot);
+          global.document = {
+            readyState: 'complete',
+            visibilityState: 'hidden',
+            body,
+            head: mkEl('head'),
+            documentElement: mkEl('html'),
+            createElement: mkEl,
+            createTextNode: mkText,
+            createDocumentFragment: () => mkEl('frag'),
+            createElementNS: (_ns, tag) => mkEl(tag),
+            getElementById: (id) => body.querySelector('#' + id),
+            addEventListener() {},
+            querySelectorAll: (sel) => sel === '[data-index] a[href]' ? [anchor] : body.querySelectorAll(sel),
+            querySelector: (sel) => body.querySelector(sel),
+          };
+          eval(code);
+          setTimeout(() => {
+            const cards = qa.querySelectorAll('.pewter-thread-card');
+            const titles = cards.map(c => c.textContent);
+            const idxCli = titles.findIndex(t => t.includes('Research Sauers vs ATG'));
+            const idxOld = titles.findIndex(t => t.includes('Old job with replies'));
+            if (idxCli === -1 || idxOld === -1 || idxCli >= idxOld) {
+              console.error('CLI_JOB_NOT_AT_TOP', { idxCli, idxOld, titles });
+              process.exit(2);
+            }
+
+            // Also verify `net.intentiondense.ligand` `{handle, model}` renders a `scout · gemini-4-neon` pill on @ligand messages!
+            window.__pewterMatrixClient = {
+              getRoom: (rid) => rid === ROOM_ID ? {
+                roomId: ROOM_ID,
+                name: 'jobs',
+                getCanonicalAlias: () => '#jobs:pewter.intentiondense.net',
+                getJoinedMembers: () => [{ userId: '@sylvia:pewter.intentiondense.net' }, { userId: '@ligand:pewter.intentiondense.net' }],
+                currentState: { getStateEvents: () => [] },
+                findEventById: (eid) => eid === '$peerMsg1' ? {
+                  getSender: () => '@ligand:pewter.intentiondense.net',
+                  getContent: () => ({
+                    msgtype: 'm.text',
+                    body: 'Checked commit timestamps.',
+                    'net.intentiondense.ligand': { session: 'ses_peer1', handle: 'scout', model: 'gemini-4-neon' }
+                  })
+                } : null,
+              } : null,
+            };
+            const msgRow = mkEl('div');
+            msgRow.setAttribute('data-message-id', '$peerMsg1');
+            const hdrRow = mkEl('div');
+            const tm = mkEl('time');
+            tm.textContent = '08:12';
+            hdrRow.appendChild(tm);
+            msgRow.appendChild(hdrRow);
+            msgRow.querySelector = (sel) => {
+              if (sel === 'time') return tm;
+              if (sel === '[data-pewter-ligand-meta]') {
+                return hdrRow.children.find(c => c.getAttribute && c.getAttribute('data-pewter-ligand-meta') === '1') || null;
+              }
+              return null;
+            };
+            const origQSA = global.document.querySelectorAll;
+            global.document.querySelectorAll = (sel) => sel === '[data-message-id]' ? [msgRow] : origQSA(sel);
+            window.__pewterOpenThread(ROOM_ID, '$cliUnpinned0Reply');
+            setTimeout(() => {
+              const pill = msgRow.querySelector('[data-pewter-ligand-meta]');
+              if (!pill || pill.textContent !== 'scout · gemini-4-neon') {
+                console.error('MISSING_LIGAND_PEER_META_PILL', pill && pill.textContent);
+                process.exit(3);
+              }
+              console.log('CLI_JOB_DISCOVERY_AND_SORT_OK');
+              process.exit(0);
+            }, 60);
+          }, 120);
+          """.replace("__INIT_PATH__", json.dumps(str(init_path)))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CLI_JOB_DISCOVERY_AND_SORT_OK", res.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node required for JS runtime check")
     def test_full_bundle_patch_enables_supports_threads_and_prevents_timeline_reset_deadlock(self):
         # Realistic minified Cinny + matrix-js-sdk surface exercising every sub1 patch in
         # patch_cinny_main_bundle, including:

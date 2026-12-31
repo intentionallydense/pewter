@@ -16,6 +16,8 @@ ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to r
                                             read marker (--unread); marks read. Media shows as
                                             [image: name.png 120 KB mxc://server/id]
   pewter send ROOM --file PATH [--caption TEXT] [--thread EVENT] [--plain]
+                                            [--vm] [--size TYPE] [--folder PATH]
+                                            [--backend cc|agy|native] [--model ID] [--pin]
   pewter pin ROOM EVENT [--unpin] [--thread ROOT]  channel pins (m.room.pinned_events), or with --thread a
                                             per-thread list (net.intentiondense.pewter.thread_pins, state_key=ROOT)
                                             upload a file (25 MiB max) and post it as an image,
@@ -23,9 +25,12 @@ ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to r
   pewter fetch MXC_URI [-o PATH]            download media (authenticated endpoint); default PATH is
                                             the file's own name (else its media id) in the current dir
   pewter post ROOM TEXT [--thread EVENT] [--plain]
+                        [--vm] [--size TYPE] [--folder PATH] [--backend cc|agy|native] [--model ID] [--pin]
                                             @name / @user:server / @room in TEXT become real mentions.
                                             Markdown and $maths$ / $$maths$$ are also sent as HTML
-                                            (formatted_body) for clients; --plain skips that
+                                            (formatted_body) for clients; --plain skips that.
+                                            In #jobs, --vm/--size/--folder/--backend/--model set ligand's
+                                            job fields and pin the new job root so it shows up immediately
   pewter dm USER TEXT [--plain]             USER: @user:server or a bare name on your server
   pewter react ROOM EVENT KEY               e.g. pewter react general '$abc' 👍
   pewter search QUERY [--room ROOM]         server-side search
@@ -511,7 +516,13 @@ def when(ev) -> str:
 def show(ev, out):
     c = ev.get("content", {})
     rel = c.get("m.relates_to") or {}
-    head = f"--- from {ev['sender']} at {when(ev)} UTC, id {ev['event_id']}"
+    lig = c.get("net.intentiondense.ligand") if isinstance(c.get("net.intentiondense.ligand"), dict) else None
+    who = ev["sender"]
+    if lig and (lig.get("handle") or lig.get("model")):
+        tag = " · ".join(clean(str(lig[k])) for k in ("handle", "model") if lig.get(k))
+        if tag:
+            who = f"{who} [{tag}]"
+    head = f"--- from {who} at {when(ev)} UTC, id {ev['event_id']}"
     if rel.get("rel_type") == "m.thread":
         head += f", in thread {rel.get('event_id')}"
     print(head, file=out)
@@ -578,6 +589,64 @@ def user_ref(mx: Matrix, u: str) -> str:
     return u if ":" in u else f"@{u.lstrip('@')}:{mx.server_name}"
 
 
+LIGAND_MENTION = re.compile(r"(?<![\w@/.])(@ligand:[A-Za-z0-9][\w.-]{0,63})")
+LIGAND_NEXT_WORD = re.compile(r"[ \t]+([^\s]+)")
+BACKEND_CANON = {"cc": "claude-code", "claude-code": "claude-code",
+                 "agy": "agy", "antigravity": "agy", "native": "native"}
+
+
+def add_job_args(p):
+    p.add_argument("--vm", action="store_true", help="run @ligand:<project> on a throwaway VM")
+    p.add_argument("--size", metavar="TYPE", help="VM server type (e.g. cx23, cx33, cx43, cx53); implies --vm")
+    p.add_argument("--folder", metavar="PATH", help="sandboxed folder relative to the owner's home")
+    p.add_argument("--backend", choices=tuple(BACKEND_CANON), help="harness backend for @ligand:<project>")
+    p.add_argument("--model", metavar="ID", help="model id for @ligand:<project>")
+    p.add_argument("--pin", action="store_true", help="pin the sent root event in m.room.pinned_events")
+
+
+def prepare_job_launch(body: str | None, a) -> tuple[str | None, dict, bool]:
+    """Validate and apply #jobs launch options, returning (updated_body, extra_content, auto_pin)."""
+    has_job = bool(a.vm or a.size or a.folder or a.backend or a.model)
+    if not has_job:
+        return body, {}, False
+    if a.thread:
+        sys.exit("pewter: job options (--vm/--size/--folder/--backend/--model) only apply when starting a new thread")
+    if a.folder and (a.vm or a.size):
+        sys.exit("pewter: --folder and --vm/--size are mutually exclusive")
+    if not body or not LIGAND_MENTION.search(clean(body)):
+        sys.exit("pewter: job options require @ligand:<project> in the message text (or --caption)")
+    if a.backend:
+        want = BACKEND_CANON[a.backend]
+        m = LIGAND_MENTION.search(body)
+        w = LIGAND_NEXT_WORD.match(body, m.end()) if m else None
+        word = w.group(1).rstrip(".,:;!?").lower() if w else ""
+        if word in BACKEND_CANON:
+            if BACKEND_CANON[word] != want:
+                sys.exit(f"pewter: message already picks backend {word!r} after {m.group(1)}")
+        else:
+            body = body[:m.end()] + f" {a.backend}" + body[m.end():]
+    extra = {}
+    if a.vm or a.size:
+        extra["net.intentiondense.pewter.vm"] = True
+        if a.size:
+            extra["net.intentiondense.pewter.vm_size"] = a.size
+    if a.folder:
+        extra["net.intentiondense.pewter.folder"] = a.folder
+    if a.model:
+        extra["net.intentiondense.pewter.model"] = a.model
+    return body, extra, True
+
+
+def pin_room_event(mx: Matrix, room: str, eid: str, strict: bool = False) -> None:
+    try:
+        cur = list((mx.state(room, "m.room.pinned_events", "") or {}).get("pinned") or [])
+        if eid not in cur:
+            mx.call("PUT", f"/rooms/{q(room)}/state/m.room.pinned_events/", {"pinned": cur + [eid]})
+    except MatrixError:
+        if strict:
+            raise
+
+
 def main(argv=None, out=None):
     out = out or sys.stdout
     ap = argparse.ArgumentParser(prog="pewter", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -592,9 +661,11 @@ def main(argv=None, out=None):
     p = sub.add_parser("send"); p.add_argument("room"); p.add_argument("--file", required=True); p.add_argument("--caption")
     p.add_argument("--plain", action="store_true")
     p.add_argument("--thread")
+    add_job_args(p)
     p = sub.add_parser("fetch"); p.add_argument("mxc"); p.add_argument("-o", "--output")
     p = sub.add_parser("post"); p.add_argument("room"); p.add_argument("text"); p.add_argument("--thread")
     p.add_argument("--plain", action="store_true", help="no HTML formatting (markdown/maths) alongside the body")
+    add_job_args(p)
     p = sub.add_parser("dm"); p.add_argument("user"); p.add_argument("text"); p.add_argument("--plain", action="store_true")
     p = sub.add_parser("react"); p.add_argument("room"); p.add_argument("event"); p.add_argument("key")
     p = sub.add_parser("pin"); p.add_argument("room"); p.add_argument("event"); p.add_argument("--unpin", action="store_true"); p.add_argument("--thread", metavar="ROOT", help="pin inside this thread (net.intentiondense.pewter.thread_pins, state_key=ROOT), not the channel")
@@ -675,21 +746,27 @@ def main(argv=None, out=None):
             if not shown:
                 print("(nothing unread)" if a.unread else "(nothing)", file=out)
         elif a.cmd == "post":
+            if a.pin and a.thread:
+                sys.exit("pewter: --pin on post is for root events (use `pewter pin ROOM EVENT --thread ROOT` for thread pins)")
             r = mx.resolve(a.room)
-            body = text(a.text)
-            content = with_html({"msgtype": "m.text", "body": body, "m.mentions": mentions_for(mx, r, body)}, body, a.plain)
+            body, extra, auto_pin = prepare_job_launch(text(a.text), a)
+            content = with_html({"msgtype": "m.text", "body": body, "m.mentions": mentions_for(mx, r, body), **extra}, body, a.plain)
             if a.thread:
                 content["m.relates_to"] = {"rel_type": "m.thread", "event_id": a.thread, "is_falling_back": True,
                                            "m.in_reply_to": {"event_id": a.thread}}
             eid = mx.send(r, content)
+            if a.pin or auto_pin:
+                pin_room_event(mx, r, eid, strict=bool(a.pin))
             # no read marker here: a message that arrived while I was writing stays unread
             print(f"posted {eid}", file=out)
         elif a.cmd == "send":
+            if a.pin and a.thread:
+                sys.exit("pewter: --pin on send is for root events (use `pewter pin ROOM EVENT --thread ROOT` for thread pins)")
             r = mx.resolve(a.room)
             if not os.path.isfile(a.file):
                 sys.exit(f"pewter: no such file: {a.file}")
-            caption = text(a.caption) if a.caption else None
-            content = media_content(mx, a.file, caption)
+            caption, extra, auto_pin = prepare_job_launch(text(a.caption) if a.caption else None, a)
+            content = {**media_content(mx, a.file, caption), **extra}
             if caption:
                 with_html(content, caption, a.plain)
                 content["m.mentions"] = mentions_for(mx, r, caption)   # Mica 12-29: captions didn't ping
@@ -697,6 +774,8 @@ def main(argv=None, out=None):
                 content["m.relates_to"] = {"rel_type": "m.thread", "event_id": a.thread, "is_falling_back": True,
                                            "m.in_reply_to": {"event_id": a.thread}}
             eid = mx.send(r, content)
+            if a.pin or auto_pin:
+                pin_room_event(mx, r, eid, strict=bool(a.pin))
             print(f"sent {eid} {media_line(content)}", file=out)
         elif a.cmd == "fetch":
             try:
