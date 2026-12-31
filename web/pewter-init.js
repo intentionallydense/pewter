@@ -3210,15 +3210,42 @@
     return h + ':' + pad2(m);
   }
 
+  function formatCompactUptime(sec) {
+    var s = Math.max(0, Math.floor(Number(sec) || 0));
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    if (h > 0) return h + 'h ' + m + 'm';
+    if (m > 0) return m + 'm';
+    return '<1m';
+  }
+
+  function computeJobElapsedSeconds(job, uiState, forceLive) {
+    if (!job) return null;
+    if (!forceLive && typeof job.elapsed_s === 'number' && isFinite(job.elapsed_s)) {
+      return Math.max(0, job.elapsed_s);
+    }
+    if (typeof job.started_at === 'number' && job.started_at > 0) {
+      var isTerminal =
+        !forceLive &&
+        (uiState === 'done' || uiState === 'stopped' || uiState === 'failed' || uiState === 'paused');
+      var endRef =
+        isTerminal && typeof job.updated_at === 'number' && job.updated_at >= job.started_at
+          ? job.updated_at
+          : Date.now() / 1000;
+      return Math.max(0, endRef - job.started_at);
+    }
+    return null;
+  }
+
   function jobStatusLabel(uiState) {
     switch (uiState) {
-      case 'waiting': return 'Waiting for you';
-      case 'running': return 'Running';
+      case 'waiting': return 'Turn done · waiting for you';
+      case 'running': return 'Working';
       case 'paused': return 'Paused';
       case 'stopped': return 'Stopped';
       case 'failed': return 'Failed';
       case 'done': return 'Done';
-      default: return uiState ? uiState.charAt(0).toUpperCase() + uiState.slice(1) : 'Running';
+      default: return uiState ? uiState.charAt(0).toUpperCase() + uiState.slice(1) : 'Working';
     }
   }
 
@@ -3248,7 +3275,7 @@
         return 'VM cloning';
       case 'running':
       case 'ready':
-        return 'VM live';
+        return 'VM up';
       case 'pushing':
         return 'VM pushing';
       case 'snapshotting':
@@ -3262,7 +3289,7 @@
       case 'error':
         return 'VM failed';
       default:
-        return vState ? 'VM ' + vState : 'VM';
+        return vState ? 'VM ' + vState : 'VM up';
     }
   }
 
@@ -3293,17 +3320,18 @@
     };
   }
 
-  function formatJobVmInfo(job) {
+  function formatJobVmInfo(job, uiState) {
     if (!job || !job.vm) return null;
     if (job.vm === true) {
       return {
         state: 'creating',
-        stateLabel: 'VM',
+        stateLabel: 'VM starting',
         serverType: '',
+        uptimeText: '',
         costText: '',
         branch: '',
-        barLabel: 'VM',
-        compact: 'VM',
+        barLabel: 'VM starting',
+        compact: 'VM starting',
         tooltip: 'Throwaway Cloud VM',
         sig: 'true',
       };
@@ -3311,6 +3339,7 @@
     if (typeof job.vm !== 'object') return null;
     var vm = job.vm;
     var state = typeof vm.state === 'string' ? vm.state.trim().toLowerCase() : '';
+    var isDown = state === 'deleted' || state === 'reaped' || state === 'stopped';
     var sLabel = vmStateLabel(state);
     var sType =
       typeof vm.server_type === 'string'
@@ -3318,29 +3347,35 @@
         : typeof vm.type === 'string'
           ? vm.type.trim()
           : '';
+    var elapsedS = !isDown
+      ? typeof job.started_at === 'number' && job.started_at > 0
+        ? computeJobElapsedSeconds(job, uiState || 'running', true)
+        : computeJobElapsedSeconds(job, uiState || 'running', false)
+      : null;
+    var uptimeText = elapsedS !== null ? formatCompactUptime(elapsedS) : '';
     var costText = formatVmCostEur(vm.cost_eur, vm.cost_cents);
     var branch =
       typeof vm.branch === 'string' ? vm.branch.trim().replace(/^refs\/heads\//, '') : '';
-    var barBits = [sLabel];
-    if (sType) barBits.push(sType);
+    var headText = uptimeText ? sLabel + ' ' + uptimeText : sLabel;
+    var barBits = [headText];
     if (costText) barBits.push(costText);
-    var compactBits = [sLabel];
+    var compactBits = [headText];
     if (costText) compactBits.push(costText);
-    if (branch) compactBits.push(branch);
-    var tipBits = ['Throwaway Cloud VM', sLabel];
-    if (sType) tipBits.push('type: ' + sType);
+    var tipBits = ['Throwaway Cloud VM', headText];
     if (costText) tipBits.push('cost: ' + costText);
+    if (sType) tipBits.push('type: ' + sType);
     if (branch) tipBits.push('branch: ' + branch);
     return {
       state: state || 'running',
       stateLabel: sLabel,
       serverType: sType,
+      uptimeText: uptimeText,
       costText: costText,
       branch: branch,
       barLabel: barBits.join(' · '),
       compact: compactBits.join(' · '),
       tooltip: tipBits.join(' · '),
-      sig: [state, sType, costText, branch].join(':'),
+      sig: [state, uptimeText, costText, branch].join(':'),
     };
   }
 
@@ -3359,29 +3394,31 @@
       parts.push(working + ' of ' + job.members.length + (job.members.length === 1 ? ' agent' : ' agents'));
     }
 
-    var usedTok = typeof job.tokens_used === 'number' ? job.tokens_used : null;
-    var budTok = typeof job.token_budget === 'number' && job.token_budget > 0 ? job.token_budget : null;
-    if (usedTok !== null && budTok !== null) {
-      parts.push(formatCompactTokens(usedTok) + ' / ' + formatCompactTokens(budTok) + ' tokens');
-    } else if (usedTok !== null) {
-      parts.push(formatCompactTokens(usedTok) + ' tokens');
+    var isSwarm = Boolean(typeof job.swarm_id === 'string' && job.swarm_id.indexOf('swm_') === 0);
+    if (isSwarm) {
+      var usedTok = typeof job.tokens_used === 'number' ? job.tokens_used : null;
+      var budTok = typeof job.token_budget === 'number' && job.token_budget > 0 ? job.token_budget : null;
+      if (usedTok !== null && budTok !== null) {
+        parts.push(formatCompactTokens(usedTok) + ' / ' + formatCompactTokens(budTok) + ' tokens');
+      }
     }
 
-    var elapsedS = typeof job.elapsed_s === 'number' ? job.elapsed_s : null;
-    if (elapsedS === null && typeof job.started_at === 'number' && job.started_at > 0) {
-      var endRef =
-        (uiState === 'done' || uiState === 'stopped' || uiState === 'failed' || uiState === 'paused') &&
-        typeof job.updated_at === 'number' &&
-        job.updated_at >= job.started_at
-          ? job.updated_at
-          : Date.now() / 1000;
-      elapsedS = Math.max(0, endRef - job.started_at);
-    }
-    var wallBud = typeof job.wall_budget_s === 'number' && job.wall_budget_s > 0 ? job.wall_budget_s : null;
-    if (elapsedS !== null && wallBud !== null) {
-      parts.push(formatJobDuration(elapsedS, false) + ' / ' + formatJobDuration(wallBud, true));
-    } else if (elapsedS !== null) {
-      parts.push(formatJobDuration(elapsedS, false));
+    var hasLiveVm = Boolean(
+      job.vm &&
+        (job.vm === true ||
+          (typeof job.vm === 'object' &&
+            job.vm.state !== 'deleted' &&
+            job.vm.state !== 'reaped' &&
+            job.vm.state !== 'stopped'))
+    );
+    if (!hasLiveVm && !job.vm) {
+      var elapsedS = computeJobElapsedSeconds(job, uiState, false);
+      var wallBud = typeof job.wall_budget_s === 'number' && job.wall_budget_s > 0 ? job.wall_budget_s : null;
+      if (elapsedS !== null && wallBud !== null) {
+        parts.push(formatJobDuration(elapsedS, false) + ' / ' + formatJobDuration(wallBud, true));
+      } else if (elapsedS !== null) {
+        parts.push(formatCompactUptime(elapsedS));
+      }
     }
     return parts.join(' · ');
   }
@@ -3483,29 +3520,19 @@
     label.textContent = jobStatusLabel(uiState);
     pill.appendChild(dot);
     pill.appendChild(label);
-    bar.appendChild(pill);
-
     var projText = job.project ? '@ligand:' + String(job.project) : '';
     var folderText = String(job.cwd || job.folder || job.path || '');
-    if (projText || folderText) {
-      var proj = document.createElement('span');
-      proj.className = 'pt-job-proj';
-      proj.textContent = projText && folderText ? projText + ' → ' + folderText : projText || folderText;
-      if (folderText) proj.title = folderText;
-      bar.appendChild(proj);
-    }
-
     var backendInfo = formatJobBackendInfo(job);
-    if (backendInfo) {
-      var bkBadge = document.createElement('span');
-      bkBadge.className = 'pt-job-backend';
-      bkBadge.setAttribute('data-pt-job-backend', backendInfo.id);
-      bkBadge.textContent = backendInfo.barLabel;
-      bkBadge.title = backendInfo.tooltip;
-      bar.appendChild(bkBadge);
-    }
+    var pillTips = [];
+    if (projText && folderText) pillTips.push(projText + ' → ' + folderText);
+    else if (projText || folderText) pillTips.push(projText || folderText);
+    if (backendInfo) pillTips.push(backendInfo.tooltip);
+    if (job.model) pillTips.push('model: ' + String(job.model));
+    if (typeof job.tokens_used === 'number') pillTips.push(formatCompactTokens(job.tokens_used) + ' tokens');
+    if (pillTips.length > 0) pill.title = pillTips.join(' · ');
+    bar.appendChild(pill);
 
-    var vmInfo = formatJobVmInfo(job);
+    var vmInfo = formatJobVmInfo(job, uiState);
     if (vmInfo) {
       var vmBadge = document.createElement('span');
       vmBadge.className = 'pt-job-vm';
@@ -3514,15 +3541,6 @@
       vmBadge.textContent = vmInfo.barLabel;
       vmBadge.title = vmInfo.tooltip;
       bar.appendChild(vmBadge);
-
-      if (vmInfo.branch) {
-        var brBadge = document.createElement('span');
-        brBadge.className = 'pt-job-branch';
-        brBadge.setAttribute('data-pt-job-branch', vmInfo.branch);
-        brBadge.textContent = '⎇ ' + vmInfo.branch;
-        brBadge.title = 'Pushed branch: ' + vmInfo.branch;
-        bar.appendChild(brBadge);
-      }
     }
 
     var summary = formatJobMetricsSummary(job, uiState);
@@ -3624,7 +3642,16 @@
     }
     var job = getJobStateForThread(threadUiState.roomId, threadUiState.rootId);
     var st = normalizedJobUiState(job);
-    if (job && (st === 'running' || st === 'waiting') && typeof job.started_at === 'number') {
+    var vmLive = Boolean(
+      job &&
+        job.vm &&
+        (job.vm === true ||
+          (typeof job.vm === 'object' &&
+            job.vm.state !== 'deleted' &&
+            job.vm.state !== 'reaped' &&
+            job.vm.state !== 'stopped'))
+    );
+    if (job && (st === 'running' || st === 'waiting' || vmLive) && typeof job.started_at === 'number') {
       var t = setInterval(function () {
         renderMountedThreadSlots(true);
       }, 15000);

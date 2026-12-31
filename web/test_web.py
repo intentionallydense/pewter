@@ -919,16 +919,22 @@ class PewterWebTests(unittest.TestCase):
             process.exit(5);
           }
 
-          // Topbar slot renders thread title + #jobs live status/budget bar + VM badge & pushed branch!
+          // Topbar slot renders slim #jobs header bar: turn state + VM up/uptime/cost + swarm summary + controls!
           const jobBar = topSlot.querySelector('.pt-job-bar');
+          const statusPill = jobBar && jobBar.querySelector('.pt-job-pill');
+          const vmBadge = jobBar && jobBar.querySelector('.pt-job-vm');
           if (
             !jobBar ||
-            !jobBar.textContent.includes('Waiting for you') ||
-            !jobBar.textContent.includes('@ligand:ligand') ||
-            !jobBar.textContent.includes('Claude Code') ||
-            !jobBar.textContent.includes('VM live · cx22 · €0.002') ||
-            !jobBar.textContent.includes('⎇ ligand/job-alpha1') ||
-            !jobBar.textContent.includes('2 of 4 agents · 1.2M / 5M tokens · 0:41 / 4 h')
+            !jobBar.textContent.includes('Turn done · waiting for you') ||
+            !jobBar.textContent.includes('VM up 41m · €0.002') ||
+            !jobBar.textContent.includes('2 of 4 agents · 1.2M / 5M tokens') ||
+            jobBar.textContent.includes('@ligand:ligand') ||
+            jobBar.textContent.includes('⎇ ligand/job-alpha1') ||
+            !statusPill ||
+            !statusPill.title.includes('@ligand:ligand') ||
+            !statusPill.title.includes('Backend: Claude Code') ||
+            !vmBadge ||
+            !vmBadge.title.includes('branch: ligand/job-alpha1')
           ) {
             console.error('BAD_JOBS_HEADER_BAR', jobBar && jobBar.textContent);
             process.exit(6);
@@ -994,7 +1000,7 @@ class PewterWebTests(unittest.TestCase):
           if (
             !finishedJobBar ||
             !finishedJobBar.textContent.includes('Done') ||
-            !finishedJobBar.textContent.includes('VM deleted · cx22 · €0.002') ||
+            !finishedJobBar.textContent.includes('VM deleted · €0.002') ||
             finishedJobBar.querySelector('[data-pt-job-action="finish"]')
           ) {
             console.error('MISSING_OPTIMISTIC_DONE_VM_DELETED_STATE', finishedJobBar && finishedJobBar.textContent);
