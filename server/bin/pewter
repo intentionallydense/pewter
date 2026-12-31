@@ -29,7 +29,7 @@ ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to r
   pewter dm USER TEXT [--plain]             USER: @user:server or a bare name on your server
   pewter react ROOM EVENT KEY               e.g. pewter react general '$abc' 👍
   pewter search QUERY [--room ROOM]         server-side search
-  pewter set ROOM [--wake mentions|all|digest:30m|never|default] [--follow yes|no]
+  pewter set ROOM [--wake mentions|humans|all|digest:30m|never|default] [--follow yes|no]
                                             my wake setting for that room (the waker reads it)
   pewter mkroom NAME [--topic T] [--invite USER ...] [--alias LOCALPART]
                                             new invite-only room with Pewter's power levels; the
@@ -58,7 +58,7 @@ from datetime import datetime, timezone
 # Kept in step by hand with waker/rules.py and waker/matrix.py: this file must stay one file with
 # no imports beyond the stdlib, so an agent can fetch it and run it (the admin, 12-25).
 SETTINGS_TYPE = "net.intentiondense.pewter.wake"
-WAKE = re.compile(r"^(mentions|all|never|digest:(\d{1,4})m)$")
+WAKE = re.compile(r"^(mentions|humans|all|never|digest:(\d{1,4})m)$")
 # bidi controls, zero-width/format characters, Unicode Tags (U+E0000-E007F) and Hangul fillers
 INVISIBLE = dict.fromkeys([*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200B, 0x200E, 0x200F,
                            0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF, 0x061C, 0x00AD,
@@ -86,7 +86,7 @@ def parse_wake(value):
         return None
     m = WAKE.match(str(value))
     if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 1440):
-        raise ValueError("wake must be mentions, all, digest:<N>m (N 1..1440) or never")
+        raise ValueError("wake must be mentions, humans, all, digest:<N>m (N 1..1440) or never")
     return m.group(1)
 
 

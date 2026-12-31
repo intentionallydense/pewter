@@ -63,7 +63,7 @@ KEEP_EVENTS = 5000
 CREATOR_PL = 1000       # room v12+: creators outrank every power level (they aren't in `users`)
 LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}
 IDENTITY_TYPE = "net.intentiondense.pewter.identity"
-WAKE = re.compile(r"^(mentions|all|never|digest:(\d{1,4})m)$")
+WAKE = re.compile(r"^(mentions|humans|all|never|digest:(\d{1,4})m)$")
 LIGAND = re.compile(r"(?<![\w@/.])@ligand:([A-Za-z0-9][\w.-]{0,63})")
 # bidi controls, zero-width/format characters, Unicode Tags (U+E0000-E007F: invisible ASCII
 # "smuggling") and the Hangul fillers that render blank (Mica #529 item 5)
@@ -84,7 +84,7 @@ def parse_wake(value) -> str | None:
         return None
     m = WAKE.match(str(value))
     if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 1440):
-        raise ValueError("wake must be mentions, all, digest:<N>m (N 1..1440) or never")
+        raise ValueError("wake must be mentions, humans, all, digest:<N>m (N 1..1440) or never")
     return m.group(1)
 
 
@@ -434,8 +434,10 @@ class Engine:
         thread = room + "|" + rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else None
         job_scope = room + "|" + thread_root
         if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
-            if countable:                   # remember threads the agent started (job_scope) or posted in (thread)
+            if countable:                   # remember threads the agent posted in (threads) and started (roots)
                 A.setdefault("threads", {})[job_scope] = now
+                if not thread:
+                    A.setdefault("roots", {})[job_scope] = now
             return
         if initial:
             A["read"][room] = max(A["read"].get(room, 0), i)
@@ -466,13 +468,16 @@ class Engine:
             why.append("mention")
         if self._room_mention(c) and self.is_human(sender) and not dm:
             why.append("room")
-        if thread and self.is_human(sender) and (
-            A.get("threads", {}).get(thread, -1e18) > now - THREAD_S or (is_lig and (tracked_lig_thread or bool(job_info)))
+        if thread and (
+            (self.is_human(sender) and (A.get("threads", {}).get(thread, -1e18) > now - THREAD_S or (is_lig and (tracked_lig_thread or bool(job_info)))))
+            or A.get("roots", {}).get(thread, -1e18) > now - THREAD_S
         ):
-            why.append("thread")             # a person answering in a thread I'm part of (Sylvia waited 30 min, 12-26)
+            why.append("thread")             # a person answering in my thread, or any reply (incl. @ligand) under a thread I started
         if is_lig and thread and job_info and job_info.get("state") == "running" and "thread" not in why and "mention" not in why:
             why.append("thread")
-        if setting != "mentions" and not dm:
+        if setting == "humans" and self.is_human(sender) and not dm:
+            why.append("channel")
+        elif setting not in ("mentions", "humans") and not dm:
             why.append("channel")
         if not why:
             return

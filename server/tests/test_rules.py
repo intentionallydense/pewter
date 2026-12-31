@@ -148,12 +148,28 @@ class Policy(Sim):
         self.mark_read(BEE, LAB, last)
         self.post(LAB, ADM, "reply there", thread=last["event_id"])
         self.assertEqual(self.jobs(BEE, settle=10), [])
-        # A thread I started (posted the root message of) also wakes me on human replies!
+        # A thread I started (posted the root message of) wakes me on BOTH human and agent (@ligand) replies!
         my_root = self.post(LAB, BEE, "@ligand:ligand started by bee")
         self.mark_read(BEE, LAB, my_root)
         self.post(LAB, ADM, "is this machine still up?", thread=my_root["event_id"])
         [j_root] = self.jobs(BEE, settle=10)
         self.assertIn("thread", j_root["reasons"])
+        self.mark_read(BEE, LAB, {"event_id": j_root["events"][-1]["event_id"]})
+        self.post(LAB, MICA, "agent job report back", thread=my_root["event_id"])
+        [j_agent_root] = self.jobs(BEE, settle=10)
+        self.assertIn("thread", j_agent_root["reasons"])
+
+    def test_humans_wake_mode_wakes_on_unmentioned_human_but_not_plain_agent(self):
+        self.sync(BEE, {GEN: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "humans"}}]}})
+        self.post(GEN, MICA, "plain agent message without mention")
+        self.assertEqual(self.jobs(BEE, settle=10), [])
+        h = self.post(GEN, ADM, "unmentioned human question")
+        [j] = self.jobs(BEE, settle=10)
+        self.assertIn("channel", j["reasons"])
+        self.mark_read(BEE, GEN, h)
+        self.post(GEN, MICA, "@bee explicit agent mention", mentions=[BEE])
+        [j2] = self.jobs(BEE, settle=10)
+        self.assertIn("mention", j2["reasons"])
 
     def test_never_wakes_on_edits_reactions_notices_own(self):
         e = self.post(GEN, ADM, "@bee typo", mentions=[BEE])
