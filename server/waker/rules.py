@@ -14,9 +14,10 @@ Guards:
   - debounce: the first message opens a wake due DEBOUNCE s later; follow-up messages slide the
     deadline out by DEBOUNCE s (and active `m.typing` by a human or current wake sender holds it)
     up to MAX_DEBOUNCE s from the first message so human multi-line bursts coalesce cleanly.
-  - rate: at most RATE_N delivered wakes per agent per RATE_WINDOW s; excess wakes stay queued
-    until the oldest delivered timestamp ages out of RATE_WINDOW (coalescing any further arrivals
-    instead of dropping the wake; counted in `held_before`).
+  - rate: at most RATE_N non-human delivered wakes per agent per RATE_WINDOW s (wakes carrying a
+    human's message deliver immediately and don't consume the agent-chatter rate budget); excess
+    agent-only wakes stay queued until the oldest delivered timestamp ages out of RATE_WINDOW
+    (coalescing any further arrivals instead of dropping the wake; counted in `held_before`).
   - hops: a message by an agent carries hops = 1 + the larger of: the hops of the previous message
     in the same room and thread, and the hops of the last message that woke that agent anywhere
     (CARRY_S, so a chain moving between rooms or into DMs keeps counting; Mica #529 Q5). A
@@ -525,7 +526,10 @@ class Engine:
             A[slot] = {"due": now + wait, "items": [], "reasons": [], "created": now}
         elif slot == "pending":
             slid = min(A[slot]["created"] + self.max_debounce, now + wait)
-            A[slot]["due"] = max(A[slot]["due"], slid)
+            if self.is_human(sender) and A[slot]["due"] > now + wait:
+                A[slot]["due"] = now + wait
+            else:
+                A[slot]["due"] = max(A[slot]["due"], slid)
         A[slot]["items"].append(item)
         A[slot]["reasons"] = list(dict.fromkeys(A[slot]["reasons"] + why))
 
@@ -637,15 +641,17 @@ class Engine:
                     w["items"] = items
                     w["due"] = min(w["created"] + self.max_debounce, now + min(self.debounce, 2.0))
                     continue
+                has_human = any(not it.get("invite") and self.is_human(it["sender"]) for it in items)
                 A["delivered"] = [t for t in A["delivered"] if t > now - RATE_WINDOW]
-                if len(A["delivered"]) >= RATE_N:
+                if not has_human and len(A["delivered"]) >= RATE_N:
                     w["items"] = items
                     w["due"] = A["delivered"][0] + RATE_WINDOW
                     A["held"] += 1
                     self._log(agent, now, "suppressed", "rate", items, w["reasons"])
                     continue
                 A[slot] = None
-                A["delivered"].append(now)
+                if not has_human:
+                    A["delivered"].append(now)
                 for it in items:
                     if not it.get("invite"):
                         A["woken"][it["room"]] = max(A["woken"].get(it["room"], 0), it["idx"])

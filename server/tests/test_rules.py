@@ -304,19 +304,32 @@ class Debounce(Sim):
 
 
 class Guards(Sim):
-    def test_rate_limit_queues_and_delivers_when_window_opens(self):
+    def test_rate_limit_queues_agent_wakes_and_delivers_human_immediately(self):
+        # Agent->agent wakes cap at RATE_N per RATE_WINDOW, then queue until the window opens:
         for i in range(RATE_N + 2):
-            e = self.post(GEN, ADM, f"@bee {i}", mentions=[BEE])
+            self.post(GEN, ADM, "reset hops", to=())  # keep ADM out of BEE's wake items
+            self.e.s["hops"][GEN] = {"h": 0, "at": self.now}
+            self.e.s["carry"][MICA] = {"h": 0, "at": self.now, "scope": GEN}
+            e = self.post(GEN, MICA, f"@bee {i}", mentions=[BEE], to=(BEE,))
             got = self.jobs(BEE, settle=30)
             self.assertEqual(len(got), 1 if i < RATE_N else 0)
             if got:
                 self.mark_read(BEE, GEN, e)
-        # No extra message needed: once the oldest delivered wake ages out of RATE_WINDOW,
-        # the held messages coalesce and deliver automatically.
-        [j] = self.jobs(BEE, settle=600)
-        self.assertEqual(j["held_before"], 1)
-        self.assertEqual(j["rooms"][0]["count"], 2)
-        self.assertIn("held back", j["text"])
+        # While agent wakes are rate-held, a human reply delivers immediately (never holds a human)!
+        eh = self.post(GEN, ADM, "@bee human follow-up!", mentions=[BEE], to=(BEE,))
+        [jh] = self.jobs(BEE, settle=5)
+        self.assertEqual(jh["rooms"][0]["count"], 3)  # coalesces the 2 held agent wakes + human wake
+        self.assertEqual(jh["held_before"], 1)
+        self.mark_read(BEE, GEN, eh)
+        # Pure agent-only rate-hold still auto-delivers when RATE_WINDOW expires without any human post:
+        self.e.s["hops"][GEN] = {"h": 0, "at": self.now}
+        self.e.s["carry"][MICA] = {"h": 0, "at": self.now, "scope": GEN}
+        self.post(GEN, MICA, "@bee held agent ping", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.jobs(BEE, settle=30), [])
+        [ja] = self.jobs(BEE, settle=600)
+        self.assertEqual(ja["held_before"], 1)
+        self.assertEqual(ja["rooms"][0]["count"], 1)
+        self.assertIn("held back", ja["text"])
 
     def test_agent_chain_stops(self):
         # 1. Plain un-mentioned agent chatter in a wake="all" room still stops at HOP_LIMIT = 3:
