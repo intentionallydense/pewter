@@ -3222,7 +3222,15 @@
     }
   }
 
-  function formatVmCostEur(cost) {
+  function formatVmCostEur(cost, cents) {
+    if (typeof cost === 'string') {
+      var trimmed = cost.trim().replace(/^€\s*/, '');
+      if (!trimmed) return '';
+      cost = Number(trimmed);
+    }
+    if ((typeof cost !== 'number' || !isFinite(cost)) && typeof cents === 'number' && isFinite(cents)) {
+      cost = cents / 100;
+    }
     var v = Number(cost);
     if (typeof cost !== 'number' || !isFinite(v) || v < 0) return '';
     if (v === 0) return '€0.00';
@@ -3310,7 +3318,7 @@
         : typeof vm.type === 'string'
           ? vm.type.trim()
           : '';
-    var costText = formatVmCostEur(vm.cost_eur);
+    var costText = formatVmCostEur(vm.cost_eur, vm.cost_cents);
     var branch =
       typeof vm.branch === 'string' ? vm.branch.trim().replace(/^refs\/heads\//, '') : '';
     var barBits = [sLabel];

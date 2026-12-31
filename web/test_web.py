@@ -735,7 +735,7 @@ class PewterWebTests(unittest.TestCase):
           token_budget: 5000000,
           elapsed_s: 2460,
           wall_budget_s: 14400,
-          vm: { state: 'running', server_type: 'cx22', cost_eur: 0.002, branch: 'refs/heads/ligand/job-alpha1' },
+          vm: { state: 'running', server_type: 'cx22', cost_eur: '0.002', branch: 'refs/heads/ligand/job-alpha1' },
           members: [{ name: 'lead', model: 'deepseek-v4-pro', state: 'working', tokens: 640000 }],
         };
         const fakeRoom = {
