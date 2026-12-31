@@ -2989,6 +2989,39 @@
     return ids;
   }
 
+  function jobSortTier(roomId, item) {
+    var job = getJobStateForThread(roomId, item.rootId);
+    if (job) {
+      var ui = normalizedJobUiState(job);
+      if (ui === 'running') return 2;
+      if (ui === 'done') return 0;
+      return 1; // waiting, paused, stopped, failed
+    }
+    if (item && item.rootTs && Date.now() - item.rootTs < 120000) {
+      return 2;
+    }
+    return 0;
+  }
+
+  function sortRoomThreadItems(roomId, list) {
+    var inJobs = isJobsRoom(roomId);
+    return list.slice().sort(function (a, b) {
+      if (inJobs) {
+        var ta = jobSortTier(roomId, a);
+        var tb = jobSortTier(roomId, b);
+        if (ta !== tb) return tb - ta;
+      }
+      var aActive = inJobs || a.hasJob || a.count > 0;
+      var bActive = inJobs || b.hasJob || b.count > 0;
+      if (aActive !== bActive) return aActive ? -1 : 1;
+      if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs;
+      if (a.pinned && b.pinned && a.pinOrder !== b.pinOrder) {
+        return a.pinOrder - b.pinOrder;
+      }
+      return b.rootTs - a.rootTs;
+    });
+  }
+
   function fetchRoomThreads(roomId, force) {
     if (!roomId || !storedAccessToken()) return Promise.resolve(null);
     var cached = roomThreadsCache.get(roomId);
@@ -3169,17 +3202,7 @@
             } catch (_e) {}
           }
 
-          var inJobsRoom = isJobsRoom(roomId);
-          items.sort(function (a, b) {
-            var aActive = inJobsRoom || a.hasJob || a.count > 0;
-            var bActive = inJobsRoom || b.hasJob || b.count > 0;
-            if (aActive !== bActive) return aActive ? -1 : 1;
-            if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs;
-            if (a.pinned && b.pinned && a.pinOrder !== b.pinOrder) {
-              return a.pinOrder - b.pinOrder;
-            }
-            return b.rootTs - a.rootTs;
-          });
+          items = sortRoomThreadItems(roomId, items);
 
           var record = {
             items: items,
@@ -5976,7 +5999,7 @@
       return;
     }
     var rec = roomThreadsCache.get(roomId);
-    var items = (rec && rec.items) || [];
+    var items = rec && rec.items ? sortRoomThreadItems(roomId, rec.items) : [];
     var sig = rec ? threadListSignature(roomId, items) : 'loading|' + roomId;
     if (!force && threadUiState.listSig === sig && slotEl.children.length > 0) return;
     threadUiState.listSig = sig;
@@ -6371,9 +6394,12 @@
   // Structure contract (web/test_web.py): tree.children = [head, .pewter-thread-cards],
   // and every .pewter-thread-card's first child is its title span.
   function buildSidebarThreadTreeDom(roomId, record, roomAnchor) {
-    var items = ((record && record.items) || []).filter(function (it) {
-      return !it.archived;
-    });
+    var items = sortRoomThreadItems(
+      roomId,
+      ((record && record.items) || []).filter(function (it) {
+        return !it.archived;
+      })
+    );
     var collapsed = isRoomThreadsCollapsed(roomId);
     var seenMap = loadSeenMap();
     var me = detectStoredUserId();
@@ -6534,9 +6560,12 @@
               return;
             }
             var curTree = qa.querySelector(':scope > .pewter-thread-tree');
-            var items = ((rec && rec.items) || []).filter(function (it) {
-              return !it.archived;
-            });
+            var items = sortRoomThreadItems(
+              roomId,
+              ((rec && rec.items) || []).filter(function (it) {
+                return !it.archived;
+              })
+            );
             if (items.length === 0) {
               if (curTree) curTree.remove();
               return;

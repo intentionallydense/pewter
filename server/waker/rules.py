@@ -518,9 +518,9 @@ class Engine:
             why.append("room")
         if thread and (
             (self.is_human(sender) and (A.get("threads", {}).get(thread, -1e18) > now - THREAD_S or (is_lig and (tracked_lig_thread or bool(job_info)))))
-            or A.get("roots", {}).get(thread, -1e18) > now - THREAD_S
+            or (A.get("roots", {}).get(thread, -1e18) > now - THREAD_S and (setting != "mentions" or self.is_human(sender)))
         ):
-            why.append("thread")             # a person answering in my thread, or any reply (incl. @ligand) under a thread I started
+            why.append("thread")             # a person answering in my thread, or any reply under a thread I started (people-only when room wake is "mentions")
         if is_lig and thread and job_info and job_info.get("state") in ("running", "waiting") and "thread" not in why and "mention" not in why:
             why.append("thread")
         if setting == "humans" and self.is_human(sender) and not dm:

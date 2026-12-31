@@ -767,7 +767,8 @@ class LigandAndJobThreads(Sim):
         self.assertEqual(JOB_HOP_LIMIT, 20)
 
     def test_job_appservice_accounts_do_not_self_wake_or_rate_limit_ligand(self):
-        # WEFT starts a `#jobs` thread; `@job-honest-toad` and `@job-honest-toad-neon` post via appservice.
+        # WEFT (with wake="humans" on GEN) starts a `#jobs` thread; `@job-honest-toad` and `@job-honest-toad-neon` post via appservice.
+        self.sync(WEFT, {GEN: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "humans"}}]}})
         root = self.post(GEN, WEFT, "@ligand:ligand build Georgian orrery", mentions=[], to=(self.LIG, WEFT, BEE))
         w0 = self.jobs(self.LIG)
         self.assertEqual(len(w0), 1)
@@ -869,3 +870,27 @@ class LigandAndJobThreads(Sim):
         w2 = self.e.due(self.now)
         self.assertEqual(len(w2), 1)
         self.assertEqual(w2[0]["rooms"][0]["count"], 2)
+
+    def test_mentions_room_thread_root_ignores_unmentioned_agent_reports_but_wakes_on_human_or_mention(self):
+        # Weft sets #jobs (GEN) to wake="mentions" and launches a job root:
+        self.sync(WEFT, {GEN: {"account_data": [{"type": SETTINGS_TYPE, "content": {"wake": "mentions"}}]}})
+        root = self.post(GEN, WEFT, "@ligand:ligand agy map Balatro SOTA", to=(WEFT,))
+        self.mark_read(WEFT, GEN, root)
+
+        # Unmentioned intermediate worker posts (@ligand / @job-*) MUST NOT wake WEFT under wake="mentions"
+        worker = f"@job-balatro-work{S}"
+        self.post(GEN, worker, "strand 1 interim progress", mentions=[], thread=root["event_id"], to=(WEFT,))
+        self.post(GEN, MICA, "also checking strand 2", mentions=[], thread=root["event_id"], to=(WEFT,))
+        self.assertEqual(self.jobs(WEFT, settle=10), [])
+
+        # A human reply under WEFT's thread root DOES wake WEFT
+        h = self.post(GEN, ADM, "how far along is this?", mentions=[], thread=root["event_id"], to=(WEFT,))
+        [jh] = self.jobs(WEFT, settle=10)
+        self.assertIn("thread", jh["reasons"])
+        self.mark_read(WEFT, GEN, h)
+
+        # And when the orchestrator finishes and @mentions WEFT, WEFT wakes via mention!
+        done = self.post(GEN, worker, "@weft SOTA map is ready!", mentions=[WEFT], thread=root["event_id"], to=(WEFT,))
+        [jm] = self.jobs(WEFT, settle=10)
+        self.assertIn("mention", jm["reasons"])
+        self.assertEqual(jm["events"][-1]["event_id"], done["event_id"])

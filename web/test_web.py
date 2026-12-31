@@ -1465,19 +1465,27 @@ class PewterWebTests(unittest.TestCase):
             if (url.endsWith('/state')) {
               return {
                 ok: true, status: 200,
-                json: async () => ([{
-                  type: 'net.intentiondense.pewter.job',
-                  state_key: '$cliUnpinned0Reply',
-                  sender: '@ligand:pewter.intentiondense.net',
-                  content: { session_id: 'ses_cli1', project: 'ligand', backend: 'claude-code', model: 'claude-opus-5-6', state: 'running', started_at: 9, updated_at: 9 }
-                }])
+                json: async () => ([
+                  {
+                    type: 'net.intentiondense.pewter.job',
+                    state_key: '$cliUnpinned0Reply',
+                    sender: '@ligand:pewter.intentiondense.net',
+                    content: { session_id: 'ses_cli1', project: 'ligand', backend: 'claude-code', model: 'claude-opus-5-6', state: 'running', started_at: 2, updated_at: 2 }
+                  },
+                  {
+                    type: 'net.intentiondense.pewter.job',
+                    state_key: '$olderReplied',
+                    sender: '@ligand:pewter.intentiondense.net',
+                    content: { session_id: 'ses_done1', project: 'ligand', backend: 'claude-code', model: 'claude-opus-5-6', state: 'done', started_at: 50, updated_at: 99 }
+                  }
+                ])
               };
             }
             if (url.includes('/event/%24cliUnpinned0Reply')) {
               return {
                 ok: true, status: 200,
                 json: async () => ({
-                  event_id: '$cliUnpinned0Reply', sender: '@weft:pewter.intentiondense.net', origin_server_ts: 8500, type: 'm.room.message',
+                  event_id: '$cliUnpinned0Reply', sender: '@weft:pewter.intentiondense.net', origin_server_ts: 2000, type: 'm.room.message',
                   content: { msgtype: 'm.text', body: '@ligand:ligand cc Research Sauers vs ATG' }
                 })
               };
