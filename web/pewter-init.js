@@ -1764,6 +1764,26 @@
   var JOB_STATE_TYPE = 'net.intentiondense.pewter.job';
   var JOB_FOLDER_KEY = 'net.intentiondense.pewter.folder';
   var JOB_VM_KEY = 'net.intentiondense.pewter.vm';
+  var JOB_MODEL_KEY = 'net.intentiondense.pewter.model';
+  var FALLBACK_BACKEND_MODELS = {
+    'claude-code': [
+      { id: 'opus', label: 'Claude Opus' },
+      { id: 'sonnet', label: 'Claude Sonnet' },
+      { id: 'fable', label: 'Claude Fable' },
+      { id: 'haiku', label: 'Claude Haiku' },
+    ],
+    agy: [
+      { id: 'gemini-4-neon', label: 'Gemini Neon' },
+      { id: 'gemini-4-carbon', label: 'Gemini Carbon' },
+      { id: 'gemini-helium', label: 'Gemini Helium' },
+      { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen' },
+      { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+      { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+      { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+    ],
+    native: [],
+  };
   var THREAD_PINS_STATE_TYPE = 'net.intentiondense.pewter.thread_pins';
   var roomThreadPinIdsCache = new Map(); // roomId -> Map<rootId, Array<eventId>>
   var roomThreadPinsFetched = new Set(); // roomId + '|' + rootId
@@ -1803,6 +1823,7 @@
     selectedFolder: '',
     selectedVm: false,
     selectedBackend: '',
+    selectedModel: '',
     folderBrowserOpen: false,
     folderBrowsePath: '',
     jobTimerId: null,
@@ -2985,7 +3006,12 @@
     if (!roomId || roomProjectsCache.has(roomId)) return;
     var tok = storedAccessToken();
     if (!tok) return;
-    roomProjectsCache.set(roomId, { projects: [{ name: 'ligand', folder: '~/src/ligand' }], canPickFolder: true, loaded: false });
+    roomProjectsCache.set(roomId, {
+      projects: [{ name: 'ligand', folder: '~/src/ligand' }],
+      backends: null,
+      canPickFolder: true,
+      loaded: false,
+    });
     (origFetch || window.fetch)
       .call(window, '/_pewter/jobs/projects?room_id=' + encodeURIComponent(roomId), {
         method: 'GET',
@@ -2999,12 +3025,57 @@
         var list = Array.isArray(d.projects) && d.projects.length ? d.projects : [{ name: 'ligand', folder: '~/src/ligand' }];
         roomProjectsCache.set(roomId, {
           projects: list,
+          backends: Array.isArray(d.backends) ? d.backends : null,
           canPickFolder: d.can_pick_folder !== false,
           loaded: true,
         });
         renderMountedThreadSlots(true);
       })
       .catch(function () {});
+  }
+
+  function resolveBackendModelOptions(projInfo, selectedBackend) {
+    var p0 =
+      projInfo && Array.isArray(projInfo.projects) && projInfo.projects[0] && typeof projInfo.projects[0] === 'object'
+        ? projInfo.projects[0]
+        : null;
+    var projBk = p0 && typeof p0.backend === 'string' && p0.backend ? p0.backend : 'native';
+    var effBk =
+      selectedBackend === 'cc'
+        ? 'claude-code'
+        : selectedBackend === 'agy'
+          ? 'agy'
+          : selectedBackend === 'native'
+            ? 'native'
+            : projBk;
+    var models = null;
+    if (projInfo && Array.isArray(projInfo.backends)) {
+      for (var i = 0; i < projInfo.backends.length; i += 1) {
+        var b = projInfo.backends[i];
+        if (b && b.id === effBk && Array.isArray(b.models)) {
+          models = b.models
+            .filter(function (m) {
+              return m && typeof m.id === 'string' && m.id;
+            })
+            .map(function (m) {
+              return { id: m.id, label: String(m.label || m.id) };
+            });
+          break;
+        }
+      }
+    }
+    if (!models) {
+      models = (FALLBACK_BACKEND_MODELS[effBk] || []).slice();
+    }
+    var defaultId = !selectedBackend && p0 && typeof p0.model === 'string' && p0.model ? p0.model : models[0] ? models[0].id : '';
+    var defaultLabel = defaultId;
+    for (var j = 0; j < models.length; j += 1) {
+      if (models[j].id === defaultId) {
+        defaultLabel = models[j].label;
+        break;
+      }
+    }
+    return { backendId: effBk, models: models, defaultLabel: defaultLabel };
   }
 
   function loadJobsDirsForRoom(roomId, relPath) {
@@ -3047,13 +3118,22 @@
       evType === 'm.room.message' &&
       content &&
       typeof content === 'object' &&
-      (threadUiState.selectedVm || threadUiState.selectedFolder || threadUiState.selectedBackend) &&
+      (threadUiState.selectedVm ||
+        threadUiState.selectedFolder ||
+        threadUiState.selectedBackend ||
+        threadUiState.selectedModel) &&
       isJobsRoom(roomId)
     ) {
       if (threadUiState.selectedVm) {
         content[JOB_VM_KEY] = true;
       } else if (threadUiState.selectedFolder) {
         content[JOB_FOLDER_KEY] = threadUiState.selectedFolder;
+      }
+      var blockedAgentOnFolder =
+        threadUiState.selectedFolder &&
+        (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy');
+      if (threadUiState.selectedModel && !blockedAgentOnFolder) {
+        content[JOB_MODEL_KEY] = threadUiState.selectedModel;
       }
       if (
         threadUiState.open &&
@@ -3068,13 +3148,9 @@
             projRec.projects[0] &&
             projRec.projects[0].name) ||
           'ligand';
-        var bk =
-          threadUiState.selectedFolder &&
-          (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy')
-            ? ''
-            : threadUiState.selectedBackend;
+        var bk = blockedAgentOnFolder ? '' : threadUiState.selectedBackend;
         var hasMention = /@ligand:[A-Za-z0-9_.-]+/.test(content.body);
-        if (!hasMention && (threadUiState.selectedVm || threadUiState.selectedFolder || bk)) {
+        if (!hasMention && (threadUiState.selectedVm || threadUiState.selectedFolder || bk || threadUiState.selectedModel)) {
           var tagPrefix = '@ligand:' + defaultProj + (bk ? ' ' + bk : '') + ' ';
           content.body = tagPrefix + content.body.replace(/^(?:@?ligand\b[:\s]*)/i, '');
           if (typeof content.formatted_body === 'string') {
@@ -3134,6 +3210,7 @@
           threadUiState.selectedFolder = '';
           threadUiState.selectedVm = false;
           threadUiState.selectedBackend = '';
+          threadUiState.selectedModel = '';
           threadUiState.folderBrowserOpen = false;
           mxFetchJson(
             '/_matrix/client/v3/rooms/' +
@@ -4327,9 +4404,11 @@
       threadUiState.selectedFolder,
       threadUiState.selectedVm ? 'vm1' : 'vm0',
       threadUiState.selectedBackend,
+      threadUiState.selectedModel,
       threadUiState.folderBrowserOpen ? 'fb1' : 'fb0',
       threadUiState.folderBrowsePath,
       JSON.stringify(projInfo.projects),
+      JSON.stringify(projInfo.backends || null),
       dirRec ? JSON.stringify(dirRec) : '',
     ].join('|');
     if (threadUiState.createSig === sig && slotEl.children.length > 0) return;
@@ -4366,6 +4445,12 @@
       });
       card.appendChild(chips);
 
+      var defaultProjObj =
+        projInfo && Array.isArray(projInfo.projects) && projInfo.projects[0] && typeof projInfo.projects[0] === 'object'
+          ? projInfo.projects[0]
+          : null;
+      var projSandboxed = Boolean(defaultProjObj && defaultProjObj.sandbox === true);
+      var projCanVm = Boolean(!defaultProjObj || defaultProjObj.has_vm !== false);
       var bkBox = document.createElement('div');
       bkBox.className = 'pt-folder-box';
       bkBox.setAttribute('data-pt-backend-picker', '1');
@@ -4377,7 +4462,7 @@
       var bkChips = document.createElement('div');
       bkChips.className = 'pt-starter-chips';
       bkChips.style.marginTop = '0';
-      var sandboxLocked = Boolean(threadUiState.selectedFolder);
+      var sandboxLocked = Boolean(threadUiState.selectedFolder || (projSandboxed && !projCanVm));
       [
         { id: '', label: 'Default' },
         { id: 'cc', label: 'Claude Code', unsandboxedOnly: true },
@@ -4393,10 +4478,20 @@
         bBtn.textContent = opt.label;
         if (opt.unsandboxedOnly && sandboxLocked) {
           bBtn.disabled = true;
-          bBtn.title = 'Claude Code & Antigravity cannot combine with a custom ~/ folder sandbox';
+          bBtn.title = threadUiState.selectedFolder
+            ? 'Claude Code & Antigravity cannot combine with a custom ~/ folder sandbox'
+            : 'This sandboxed project requires Throwaway VM for Claude Code & Antigravity';
         }
         bBtn.addEventListener('click', function () {
-          threadUiState.selectedBackend = opt.id;
+          if (threadUiState.selectedBackend !== opt.id) {
+            threadUiState.selectedBackend = opt.id;
+            threadUiState.selectedModel = '';
+          }
+          if (opt.unsandboxedOnly && projSandboxed && projCanVm && !threadUiState.selectedVm) {
+            threadUiState.selectedVm = true;
+            threadUiState.selectedFolder = '';
+            threadUiState.folderBrowserOpen = false;
+          }
           renderMountedThreadSlots(true);
         });
         bkChips.appendChild(bBtn);
@@ -4404,6 +4499,41 @@
       bkHead.appendChild(bkChips);
       bkBox.appendChild(bkHead);
       card.appendChild(bkBox);
+
+      var modelOpts = resolveBackendModelOptions(projInfo, threadUiState.selectedBackend);
+      if (modelOpts.models.length > 0) {
+        var mdBox = document.createElement('div');
+        mdBox.className = 'pt-folder-box';
+        mdBox.setAttribute('data-pt-model-picker', '1');
+        var mdHead = document.createElement('div');
+        mdHead.className = 'pt-folder-head';
+        var mdLabel = document.createElement('span');
+        mdLabel.textContent = 'Model:';
+        mdHead.appendChild(mdLabel);
+        var mdChips = document.createElement('div');
+        mdChips.className = 'pt-starter-chips';
+        mdChips.style.marginTop = '0';
+        var mdChoices = [
+          { id: '', label: modelOpts.defaultLabel ? 'Default (' + modelOpts.defaultLabel + ')' : 'Default' },
+        ].concat(modelOpts.models);
+        mdChoices.forEach(function (mOpt) {
+          var mBtn = document.createElement('button');
+          mBtn.type = 'button';
+          mBtn.className = 'pt-starter-chip';
+          mBtn.setAttribute('data-pt-model-choice', mOpt.id || 'default');
+          var mActive = threadUiState.selectedModel === mOpt.id;
+          mBtn.setAttribute('aria-pressed', mActive ? 'true' : 'false');
+          mBtn.textContent = mOpt.label;
+          mBtn.addEventListener('click', function () {
+            threadUiState.selectedModel = mOpt.id;
+            renderMountedThreadSlots(true);
+          });
+          mdChips.appendChild(mBtn);
+        });
+        mdHead.appendChild(mdChips);
+        mdBox.appendChild(mdHead);
+        card.appendChild(mdBox);
+      }
 
       var vmBox = document.createElement('div');
       vmBox.className = 'pt-folder-box';
@@ -4429,6 +4559,12 @@
         if (threadUiState.selectedVm) {
           threadUiState.selectedFolder = '';
           threadUiState.folderBrowserOpen = false;
+        } else if (
+          projSandboxed &&
+          (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy')
+        ) {
+          threadUiState.selectedBackend = '';
+          threadUiState.selectedModel = '';
         }
         renderMountedThreadSlots(true);
       });
@@ -4497,6 +4633,7 @@
               threadUiState.selectedFolder = cleaned;
               if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
                 threadUiState.selectedBackend = '';
+                threadUiState.selectedModel = '';
               }
               renderMountedThreadSlots(true);
             }
@@ -4529,6 +4666,7 @@
               threadUiState.selectedFolder = threadUiState.folderBrowsePath;
               if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
                 threadUiState.selectedBackend = '';
+                threadUiState.selectedModel = '';
               }
               renderMountedThreadSlots(true);
             });

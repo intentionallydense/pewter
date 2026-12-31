@@ -1069,38 +1069,50 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_VM_MESSAGE_CONTENT_KEYS', bareVmMsg);
             process.exit(10);
           }
-          // Verify Claude Code & Antigravity backends combine cleanly with Throwaway VM!
+          // Verify Claude Code & Antigravity backends combine cleanly with Throwaway VM + Model picker!
           const ccOnVmChoice = createSlot.querySelector('[data-pt-backend-choice="cc"]');
           if (!ccOnVmChoice || ccOnVmChoice.disabled) {
             console.error('CC_SHOULD_BE_ENABLED_ON_THROWAWAY_VM');
             process.exit(10);
           }
           ccOnVmChoice.click();
+          const sonnetChip = createSlot.querySelector('[data-pt-model-choice="sonnet"]');
+          if (!sonnetChip) {
+            console.error('MISSING_CC_MODEL_PICKER_CHIPS');
+            process.exit(10);
+          }
+          sonnetChip.click();
           const ccVmMsg = { msgtype: 'm.text', body: 'check lean proof' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', ccVmMsg);
           if (
             ccVmMsg['net.intentiondense.pewter.vm'] !== true ||
+            ccVmMsg['net.intentiondense.pewter.model'] !== 'sonnet' ||
             ccVmMsg.body !== '@ligand:ligand cc check lean proof'
           ) {
             console.error('BAD_CC_ON_VM_MSG', ccVmMsg);
             process.exit(10);
           }
           createSlot.querySelector('[data-pt-backend-choice="default"]').click();
-          // Toggle VM back off to verify Backend selector (cc / agy / native) and ~/ folder picker flows
+          // Toggle VM back off to verify Backend selector (cc / agy / native), Model reset, and ~/ folder picker flows
           createSlot.querySelector('[data-pt-vm-toggle]').click();
 
           const agyChoice = createSlot.querySelector('[data-pt-backend-choice="agy"]');
           if (!agyChoice || agyChoice.disabled) { console.error('BAD_AGY_BACKEND_CHOICE'); process.exit(10); }
           agyChoice.click();
+          const orchChip = createSlot.querySelector('[data-pt-model-choice="gemini-pro-orchestrator-neon"]');
+          if (!orchChip) { console.error('MISSING_AGY_ORCHESTRATOR_MODEL_CHIP'); process.exit(10); }
+          orchChip.click();
           const bareAgyMsg = { msgtype: 'm.text', body: 'inspect thread header', formatted_body: '<p>inspect thread header</p>' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareAgyMsg);
           if (
+            bareAgyMsg['net.intentiondense.pewter.model'] !== 'gemini-pro-orchestrator-neon' ||
             bareAgyMsg.body !== '@ligand:ligand agy inspect thread header' ||
             !bareAgyMsg.formatted_body.startsWith('@ligand:ligand agy ')
           ) {
             console.error('BAD_AGY_AUTO_PREFIX', bareAgyMsg);
             process.exit(10);
           }
+          createSlot.querySelector('[data-pt-model-choice="default"]').click();
           const explicitProjMsg = { msgtype: 'm.text', body: '@ligand:ligand check tests' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', explicitProjMsg);
           if (explicitProjMsg.body !== '@ligand:ligand agy check tests') {
