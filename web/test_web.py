@@ -840,6 +840,12 @@ class PewterWebTests(unittest.TestCase):
             const reqObj = init && init.body ? JSON.parse(init.body) : {};
             return { ok: true, status: 200, json: async () => ({ ok: true, ligand: { resized: true, server_type: reqObj.server_type || 'cx43' } }) };
           }
+          if (url.includes('/_pewter/jobs/ses_vm1/model')) {
+            const reqObj = init && init.body ? JSON.parse(init.body) : {};
+            const nextBk = reqObj.backend || 'claude-code';
+            const nextMd = reqObj.model || (nextBk === 'agy' ? 'gemini-4-neon' : 'claude-opus-5-5');
+            return { ok: true, status: 200, json: async () => ({ ok: true, ligand: { id: 'ses_vm1', backend: nextBk, model: nextMd } }) };
+          }
           return { ok: true, status: 200, json: async () => ({}) };
         };
 
@@ -1050,8 +1056,31 @@ class PewterWebTests(unittest.TestCase):
             process.exit(9);
           }
 
+          // Switch in-thread Backend / Model selects -> POST /_pewter/jobs/ses_vm1/model & optimistic state preserving Paused!
+          const jobModelSel = resizedJobBar.querySelector('[data-pt-job-action="model"]');
+          const jobBackendSel = resizedJobBar.querySelector('[data-pt-job-action="backend"]');
+          if (!jobModelSel || !jobBackendSel || jobBackendSel.value !== 'claude-code') {
+            console.error('NO_JOB_HEADER_BACKEND_OR_MODEL_SELECT', jobBackendSel && jobBackendSel.value, !!jobModelSel);
+            process.exit(9);
+          }
+          jobModelSel.value = 'claude-opus-5-5';
+          jobModelSel.dispatchEvent({ type: 'change', target: jobModelSel });
+          await new Promise(r => setTimeout(r, 30));
+          const modelReq = sentRequests.find(x => x.url.includes('/_pewter/jobs/ses_vm1/model'));
+          const modelReqBody = modelReq ? JSON.parse(modelReq.init.body) : null;
+          if (!modelReq || modelReq.init.headers.Authorization !== 'Bearer tok_jobs' || !modelReqBody || modelReqBody.model !== 'claude-opus-5-5') {
+            console.error('BAD_JOB_MODEL_REQUEST', modelReq, modelReqBody);
+            process.exit(9);
+          }
+          const modelUpdatedBar = topSlot.querySelector('.pt-job-bar');
+          const modelSelAfter = modelUpdatedBar && modelUpdatedBar.querySelector('[data-pt-job-action="model"]');
+          if (!modelUpdatedBar || !modelSelAfter || modelSelAfter.value !== 'claude-opus-5-5' || !modelUpdatedBar.textContent.includes('Paused')) {
+            console.error('MISSING_OPTIMISTIC_JOB_MODEL_STATE', modelSelAfter && modelSelAfter.value, modelUpdatedBar && modelUpdatedBar.textContent);
+            process.exit(9);
+          }
+
           // Click [Finish VM] -> POST /_pewter/jobs/ses_vm1/finish & optimistic "Done" + "VM deleted" UI!
-          const finishBtn = resizedJobBar.querySelector('[data-pt-job-action="finish"]');
+          const finishBtn = modelUpdatedBar.querySelector('[data-pt-job-action="finish"]');
           if (!finishBtn || finishBtn.disabled) { console.error('NO_FINISH_VM_BTN', finishBtn); process.exit(9); }
           finishBtn.click();
           await new Promise(r => setTimeout(r, 25));
@@ -1187,17 +1216,20 @@ class PewterWebTests(unittest.TestCase):
             process.exit(10);
           }
           ccOnVmChoice.click();
-          const sonnetChip = createSlot.querySelector('[data-pt-model-choice="sonnet"]');
+          const modelSel = createSlot.querySelector('[data-pt-model-select="1"]');
+          const sonnetOpt = createSlot.querySelector('[data-pt-model-choice="sonnet"]');
+          const opus55Opt = createSlot.querySelector('[data-pt-model-choice="claude-opus-5-5"]');
           const modelRow = createSlot.querySelector('[data-pt-model-picker]');
           if (!modelRow || modelRow.className !== 'pt-form-row' || modelRow.children[0].textContent !== 'Model') {
             console.error('MISSING_MODEL_FORM_ROW');
             process.exit(10);
           }
-          if (!sonnetChip) {
-            console.error('MISSING_CC_MODEL_PICKER_CHIPS');
+          if (!modelSel || !sonnetOpt || !opus55Opt) {
+            console.error('MISSING_CC_MODEL_PICKER_SELECT');
             process.exit(10);
           }
-          sonnetChip.click();
+          modelSel.value = 'sonnet';
+          modelSel.dispatchEvent({ type: 'change', target: modelSel });
           const ccVmMsg = { msgtype: 'm.text', body: 'check lean proof' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', ccVmMsg);
           if (
@@ -1224,9 +1256,11 @@ class PewterWebTests(unittest.TestCase):
           const agyChoice = createSlot.querySelector('[data-pt-backend-choice="agy"]');
           if (!agyChoice || agyChoice.disabled) { console.error('BAD_AGY_BACKEND_CHOICE'); process.exit(10); }
           agyChoice.click();
-          const orchChip = createSlot.querySelector('[data-pt-model-choice="gemini-pro-orchestrator-neon"]');
-          if (!orchChip) { console.error('MISSING_AGY_ORCHESTRATOR_MODEL_CHIP'); process.exit(10); }
-          orchChip.click();
+          const agyModelSel = createSlot.querySelector('[data-pt-model-select="1"]');
+          const orchOpt = createSlot.querySelector('[data-pt-model-choice="gemini-pro-orchestrator-neon"]');
+          if (!agyModelSel || !orchOpt) { console.error('MISSING_AGY_ORCHESTRATOR_MODEL_SELECT'); process.exit(10); }
+          agyModelSel.value = 'gemini-pro-orchestrator-neon';
+          agyModelSel.dispatchEvent({ type: 'change', target: agyModelSel });
           const bareAgyMsg = { msgtype: 'm.text', body: 'inspect thread header', formatted_body: '<p>inspect thread header</p>' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareAgyMsg);
           if (
@@ -1237,7 +1271,9 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_AGY_AUTO_PREFIX', bareAgyMsg);
             process.exit(10);
           }
-          createSlot.querySelector('[data-pt-model-choice="default"]').click();
+          const agyModelSelReset = createSlot.querySelector('[data-pt-model-select="1"]');
+          agyModelSelReset.value = '';
+          agyModelSelReset.dispatchEvent({ type: 'change', target: agyModelSelReset });
           const explicitProjMsg = { msgtype: 'm.text', body: '@ligand:ligand check tests' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', explicitProjMsg);
           if (explicitProjMsg.body !== '@ligand:ligand agy check tests') {

@@ -235,12 +235,13 @@ class JobControlBridgeTests(TranscribeTests):
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
                 self.outer.lig_calls.append((self.command, self.path, body, hdrs))
-                raw = json.dumps({"swarm": {"state": "ok"}, "path": self.path}).encode("utf-8")
+                raw = json.dumps({"swarm": {"state": "ok"}, "path": self.path, **body}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+            do_PATCH = do_POST
 
         self.lig_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLigandHandler)
         self.lig_srv.daemon_threads = True
@@ -371,6 +372,18 @@ class JobControlBridgeTests(TranscribeTests):
         self.assertEqual(c6, 200, b6)
         self.assertEqual(self.lig_calls[-1][1], "/api/sessions/ses_solo9/vm/resize")
         self.assertEqual(self.lig_calls[-1][2], {"server_type": "cx53"})
+
+        # Backend/model switch (POST /_pewter/jobs/<ses>/model -> ligand PATCH /api/sessions/<ses>, admin only)
+        self.assertEqual(self._job_ctrl("ses_solo9", "model", {"room_id": self.gen, "model": "claude-opus-5-5"}, self.tweft)[0], 403)
+        self.assertEqual(self._job_ctrl("swm_alpha1", "model", {"room_id": self.gen, "model": "claude-opus-5-5"}, self.tadm)[0], 400)
+        self.assertEqual(self._job_ctrl("ses_solo9", "model", {"room_id": self.gen}, self.tadm)[0], 400)
+        self.assertEqual(self._job_ctrl("ses_solo9", "model", {"room_id": self.gen, "backend": "bogus"}, self.tadm)[0], 400)
+        self.assertEqual(self._job_ctrl("ses_solo9", "model", {"room_id": self.gen, "model": "../bad"}, self.tadm)[0], 400)
+        c7, b7 = self._job_ctrl("ses_solo9", "model", {"room_id": self.gen, "backend": "cc", "model": "claude-opus-5-5"}, self.tadm)
+        self.assertEqual(c7, 200, b7)
+        self.assertEqual(self.lig_calls[-1][0], "PATCH")
+        self.assertEqual(self.lig_calls[-1][1], "/api/sessions/ses_solo9")
+        self.assertEqual(self.lig_calls[-1][2], {"backend": "claude-code", "model": "claude-opus-5-5"})
 
 
 if __name__ == "__main__":

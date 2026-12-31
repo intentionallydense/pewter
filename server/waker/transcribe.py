@@ -163,8 +163,16 @@ DICTATE_MAX_WAIT_S = 55.0  # long-poll ceiling (nginx proxy_read_timeout is 70 s
 DICTATE_SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 DICTATE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
-JOB_ROUTE_RE = re.compile(r"^/_pewter/jobs/((?:swm|ses)_[A-Za-z0-9_]{1,64})/(pause|resume|stop|finish|resize)$")
+JOB_ROUTE_RE = re.compile(r"^/_pewter/jobs/((?:swm|ses)_[A-Za-z0-9_]{1,64})/(pause|resume|stop|finish|resize|model)$")
 VM_SERVER_TYPE_RE = re.compile(r"^[a-z0-9]{2,16}$")
+JOB_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,80}$")
+JOB_BACKEND_ALIASES = {
+    "native": "native",
+    "claude-code": "claude-code",
+    "cc": "claude-code",
+    "agy": "agy",
+    "antigravity": "agy",
+}
 ROOM_ID_RE = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")
 LIGAND_SENDER_RE = re.compile(r"^@ligand(?:-[A-Za-z0-9._=/+-]+)?:", re.IGNORECASE)
 JOB_STATE_TYPE = "net.intentiondense.pewter.job"
@@ -529,8 +537,8 @@ def make_handler(svc: TranscribeService):
             pl = room_power_from_state(state, user_id)
             if pl < MODERATOR_PL:
                 return self._json(HTTPStatus.FORBIDDEN, {"error": "moderator or admin power (>= 50) required"})
-            if action in ("finish", "resize") and pl < ADMIN_PL:
-                return self._json(HTTPStatus.FORBIDDEN, {"error": f"admin power (>= 100) required to {action} a VM job"})
+            if action in ("finish", "resize", "model") and pl < ADMIN_PL:
+                return self._json(HTTPStatus.FORBIDDEN, {"error": f"admin power (>= 100) required to {action} a job"})
 
             # Only trust `net.intentiondense.pewter.job` state events authored by `@ligand` (or `@ligand-*`),
             # so a power-50 moderator cannot forge a state event binding buttons to another room's job.
@@ -553,8 +561,9 @@ def make_handler(svc: TranscribeService):
                 return
 
             lig_timeout = 15
+            lig_method = "POST"
             if target_id.startswith("swm_"):
-                if action in ("finish", "resize"):
+                if action in ("finish", "resize", "model"):
                     return self._json(HTTPStatus.BAD_REQUEST, {"error": f"swarms do not support {action}"})
                 lig_verb = "end" if action == "stop" else action
                 lig_path = f"/api/swarms/{target_id}/{lig_verb}"
@@ -575,8 +584,25 @@ def make_handler(svc: TranscribeService):
                     lig_path = f"/api/sessions/{target_id}/vm/resize"
                     fwd_body = {"server_type": stype}
                     lig_timeout = 300
+                elif action == "model":
+                    fwd_body = {}
+                    if "backend" in payload and payload["backend"] is not None:
+                        raw_bk = payload["backend"].strip().lower() if isinstance(payload["backend"], str) else ""
+                        norm_bk = JOB_BACKEND_ALIASES.get(raw_bk)
+                        if not norm_bk:
+                            return self._json(HTTPStatus.BAD_REQUEST, {"error": "backend must be native, claude-code, or agy"})
+                        fwd_body["backend"] = norm_bk
+                    if "model" in payload and payload["model"] is not None:
+                        raw_md = payload["model"].strip() if isinstance(payload["model"], str) else ""
+                        if not JOB_MODEL_RE.match(raw_md):
+                            return self._json(HTTPStatus.BAD_REQUEST, {"error": "valid model id required"})
+                        fwd_body["model"] = raw_md
+                    if not fwd_body:
+                        return self._json(HTTPStatus.BAD_REQUEST, {"error": "backend or model required"})
+                    lig_path = f"/api/sessions/{target_id}"
+                    lig_method = "PATCH"
                 else:
-                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "single sessions only support stop, finish, or resize"})
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "single sessions only support stop, finish, resize, or model"})
 
             lig_req = urllib.request.Request(
                 f"{svc.ligand_url}{lig_path}",
@@ -587,7 +613,7 @@ def make_handler(svc: TranscribeService):
                     "Content-Type": "application/json",
                     "User-Agent": "pewter-jobs-bridge/1.0",
                 },
-                method="POST",
+                method=lig_method,
             )
             try:
                 with _NO_REDIRECT_OPENER.open(lig_req, timeout=lig_timeout) as lresp:

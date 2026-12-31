@@ -1775,9 +1775,16 @@
   var FALLBACK_BACKEND_MODELS = {
     'claude-code': [
       { id: 'opus', label: 'Claude Opus' },
+      { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
       { id: 'sonnet', label: 'Claude Sonnet' },
+      { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
+      { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
       { id: 'fable', label: 'Claude Fable' },
+      { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+      { id: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
       { id: 'haiku', label: 'Claude Haiku' },
+      { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
     ],
     agy: [
       { id: 'gemini-4-neon', label: 'Gemini Neon' },
@@ -2046,8 +2053,9 @@
       '.pt-job-btn[data-danger="1"]:hover,.pt-job-btn[data-danger="1"]:focus-visible{background:var(--pt-tint-critical);' +
         'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pt-critical) 55%,transparent);}',
       '.pt-job-btn:disabled{opacity:.42;cursor:default;background:transparent;}',
-      '.pt-job-select{height:1.625rem;padding:0 .5rem;border:none;border-radius:.375rem;font:inherit;font-size:.75rem;' +
+      '.pt-job-select{height:1.625rem;max-width:12.5rem;padding:0 .5rem;border:none;border-radius:.375rem;font:inherit;font-size:.75rem;' +
         'line-height:1rem;font-weight:600;color:var(--pt-on-surface);background:var(--pt-surface);cursor:pointer;' +
+        'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
         'box-shadow:inset 0 0 0 1px var(--pt-surface-line);transition:background-color .12s ease,box-shadow .12s ease;}',
       '.pt-job-select:hover,.pt-job-select:focus-visible{background:var(--pt-surface-hover);outline:none;}',
       '.pt-job-select:disabled{opacity:.42;cursor:default;background:transparent;}',
@@ -2144,6 +2152,12 @@
         '{background:var(--pt-primary-hover);}',
       '.pt-starter-chip[aria-pressed="true"] .pt-chip-sub{opacity:.72;}',
       '.pt-starter-chip:disabled{opacity:.4;cursor:not-allowed;background:transparent;}',
+      '.pt-form-select{height:1.75rem;max-width:18rem;padding:0 .625rem;border:none;border-radius:.4375rem;' +
+        'font:inherit;font-size:.8125rem;line-height:1rem;font-weight:500;color:var(--pt-on-surface);' +
+        'background:var(--pt-surface);cursor:pointer;box-shadow:inset 0 0 0 1px var(--pt-sv-line);' +
+        'transition:background-color .12s ease,box-shadow .12s ease;}',
+      '.pt-form-select:hover,.pt-form-select:focus-visible{background:var(--pt-surface-hover);outline:none;}',
+      '.pt-form-select:disabled{opacity:.4;cursor:not-allowed;background:transparent;}',
       '.pt-chip-sub{font-weight:400;opacity:.66;}',
       '.pt-proj-chip{font-family:var(--pt-mono);font-size:.78125rem;color:var(--pt-primary);}',
       '.pt-proj-chip .pt-chip-sub{color:var(--pt-on-surface);}',
@@ -3724,6 +3738,32 @@
             updated_at: Date.now() / 1000,
             vm: Object.assign({}, curVm, { state: 'running', server_type: newType }),
           };
+        } else if (action === 'model') {
+          var ligSes = data && data.ligand && typeof data.ligand === 'object' ? data.ligand : null;
+          var nextBk =
+            ligSes && typeof ligSes.backend === 'string' && ligSes.backend
+              ? ligSes.backend
+              : extraBody && typeof extraBody.backend === 'string' && extraBody.backend
+                ? extraBody.backend
+                : (curJob && curJob.backend) || 'native';
+          var pRec = roomProjectsCache.get(roomId);
+          var bkDefaultModels = resolveBackendModelOptions(
+            pRec,
+            nextBk === 'claude-code' ? 'cc' : nextBk === 'agy' ? 'agy' : 'native'
+          );
+          var nextMd =
+            ligSes && typeof ligSes.model === 'string' && ligSes.model
+              ? ligSes.model
+              : extraBody && typeof extraBody.model === 'string' && extraBody.model
+                ? extraBody.model
+                : extraBody && extraBody.backend
+                  ? bkDefaultModels.defaultId || ''
+                  : (curJob && curJob.model) || '';
+          patch = {
+            updated_at: Date.now() / 1000,
+            backend: nextBk,
+            model: nextMd,
+          };
         } else {
           var nextState =
             action === 'pause'
@@ -3841,9 +3881,104 @@
       controls.appendChild(resBtn);
     }
 
+    if (sessionId && canAdminJob && uiState !== 'done' && (!job.vm || vmLive)) {
+      if (!projRec) {
+        loadJobsProjectsForRoom(roomId);
+      }
+      var rawJobBk = job && typeof job.backend === 'string' ? job.backend.trim().toLowerCase() : '';
+      var curJobBk =
+        rawJobBk === 'cc' || rawJobBk === 'claude-code'
+          ? 'claude-code'
+          : rawJobBk === 'agy' || rawJobBk === 'antigravity'
+            ? 'agy'
+            : 'native';
+      var vmObjForBk = job && typeof job.vm === 'object' && job.vm ? job.vm : null;
+      var vmInstalledAgent =
+        vmObjForBk && typeof vmObjForBk.agent === 'string' ? vmObjForBk.agent.trim().toLowerCase() : null;
+      var localSandboxedJob = Boolean(!job.vm && job.sandbox === true);
+      var backendSel = document.createElement('select');
+      backendSel.className = 'pt-job-select';
+      backendSel.setAttribute('data-pt-job-action', 'backend');
+      backendSel.setAttribute('aria-label', 'Job backend');
+      backendSel.disabled = busy || uiState === 'running';
+      backendSel.title =
+        uiState === 'running'
+          ? 'Wait for the current turn to end (or click Stop) before changing backend'
+          : 'Switch agent harness backend';
+      [
+        { id: 'claude-code', label: 'Claude Code' },
+        { id: 'agy', label: 'Antigravity' },
+        { id: 'native', label: 'Native' },
+      ].forEach(function (bOpt) {
+        var bOptEl = document.createElement('option');
+        bOptEl.value = bOpt.id;
+        var blockedLocal = Boolean(localSandboxedJob && bOpt.id !== 'native' && bOpt.id !== curJobBk);
+        var blockedVm = Boolean(
+          vmInstalledAgent !== null && bOpt.id !== 'native' && bOpt.id !== curJobBk && bOpt.id !== vmInstalledAgent
+        );
+        bOptEl.textContent = blockedLocal
+          ? bOpt.label + ' (VM / direct folder)'
+          : blockedVm
+            ? bOpt.label + ' (not on VM)'
+            : bOpt.label;
+        if (blockedLocal || blockedVm) bOptEl.disabled = true;
+        if (bOpt.id === curJobBk) bOptEl.selected = true;
+        backendSel.appendChild(bOptEl);
+      });
+      backendSel.value = curJobBk;
+      backendSel.addEventListener('change', function (ev) {
+        var nextBk = String((ev && ev.target && ev.target.value) || '').trim();
+        if (!nextBk || nextBk === curJobBk) return;
+        sendJobControlAction(roomId, rootId, sessionId, 'model', { backend: nextBk });
+      });
+      controls.appendChild(backendSel);
+
+      var bkKeyForModels = curJobBk === 'claude-code' ? 'cc' : curJobBk === 'agy' ? 'agy' : 'native';
+      var jobModelOpts = resolveBackendModelOptions(projRec, bkKeyForModels);
+      var jobModels = jobModelOpts.models.slice();
+      var curJobModel = job && typeof job.model === 'string' && job.model.trim() ? job.model.trim() : '';
+      if (!curJobModel && jobModels.length > 0) {
+        curJobModel = jobModels[0].id;
+      }
+      if (
+        curJobModel &&
+        !jobModels.some(function (m) {
+          return m.id === curJobModel;
+        })
+      ) {
+        jobModels.unshift({ id: curJobModel, label: curJobModel });
+      }
+      if (jobModels.length > 0) {
+        var jobModelSel = document.createElement('select');
+        jobModelSel.className = 'pt-job-select';
+        jobModelSel.setAttribute('data-pt-job-action', 'model');
+        jobModelSel.setAttribute('aria-label', 'Job model');
+        jobModelSel.disabled = busy || uiState === 'running';
+        jobModelSel.title =
+          uiState === 'running'
+            ? 'Wait for the current turn to end (or click Stop) before changing model'
+            : 'Switch model for the next turn';
+        for (var mi = 0; mi < jobModels.length; mi++) {
+          var jm = jobModels[mi];
+          var mOptEl = document.createElement('option');
+          mOptEl.value = jm.id;
+          mOptEl.textContent = jm.label || jm.id;
+          if (jm.id === curJobModel) mOptEl.selected = true;
+          jobModelSel.appendChild(mOptEl);
+        }
+        jobModelSel.value = curJobModel;
+        jobModelSel.addEventListener('change', function (ev) {
+          var nextModel = String((ev && ev.target && ev.target.value) || '').trim();
+          if (!nextModel || nextModel === curJobModel) return;
+          sendJobControlAction(roomId, rootId, sessionId, 'model', { model: nextModel });
+        });
+        controls.appendChild(jobModelSel);
+      }
+    }
+
     if (sessionId && vmLive && canAdminJob) {
       if (!projRec) {
-        ensureRoomProjectsLoaded(roomId);
+        loadJobsProjectsForRoom(roomId);
       }
       var curVmObj = job && typeof job.vm === 'object' && job.vm ? job.vm : {};
       var curVmType = typeof curVmObj.server_type === 'string' && curVmObj.server_type ? curVmObj.server_type : 'cx23';
@@ -4449,6 +4584,7 @@
     var jobFolder = job ? String(job.cwd || job.folder || job.path || '') : '';
     var jobVmInfo = job ? formatJobVmInfo(job) : null;
     var jobBackendInfo = job ? formatJobBackendInfo(job) : null;
+    var jobModelId = job && typeof job.model === 'string' ? job.model : '';
     var sig = [
       mode,
       roomId,
@@ -4464,6 +4600,8 @@
       jobFolder,
       jobVmInfo ? jobVmInfo.sig : '',
       jobBackendInfo ? jobBackendInfo.id : '',
+      jobModelId,
+      topProjRec && topProjRec.loaded ? 'pl1' : 'pl0',
       canAdminTop ? 'adm1' : 'adm0',
       busyJob ? 'b1' : 'b0',
       errMsg,
@@ -4777,36 +4915,34 @@
 
       var modelOpts = resolveBackendModelOptions(projInfo, threadUiState.selectedBackend);
       if (modelOpts.models.length > 0) {
-        var mdChips = addChipGroup(addFormRow('Model', 'data-pt-model-picker'));
+        var mdRowCtl = addFormRow('Model', 'data-pt-model-picker');
+        var mdSel = document.createElement('select');
+        mdSel.className = 'pt-form-select';
+        mdSel.setAttribute('data-pt-model-select', '1');
+        mdSel.setAttribute('aria-label', 'Model');
         var restModels = modelOpts.defaultId
           ? modelOpts.models.filter(function (m) {
               return m.id !== modelOpts.defaultId;
             })
           : modelOpts.models;
-        var mdChoices = [{ id: '', label: 'Default', sub: modelOpts.defaultLabel }].concat(restModels);
+        var defaultText = modelOpts.defaultLabel ? 'Default (' + modelOpts.defaultLabel + ')' : 'Default';
+        var mdChoices = [{ id: '', label: defaultText }].concat(restModels);
         mdChoices.forEach(function (mOpt) {
-          var mBtn = document.createElement('button');
-          mBtn.type = 'button';
-          mBtn.className = 'pt-starter-chip';
-          mBtn.setAttribute('data-pt-model-choice', mOpt.id || 'default');
-          var mActive = threadUiState.selectedModel === mOpt.id;
-          mBtn.setAttribute('aria-pressed', mActive ? 'true' : 'false');
-          var mName = document.createElement('span');
-          mName.textContent = mOpt.label;
-          mBtn.appendChild(mName);
-          if (mOpt.sub) {
-            var mSub = document.createElement('span');
-            mSub.className = 'pt-chip-sub';
-            mSub.textContent = mOpt.sub;
-            mBtn.appendChild(mSub);
-            mBtn.title = 'Use the default model (' + mOpt.sub + ')';
+          var mOptEl = document.createElement('option');
+          mOptEl.value = mOpt.id;
+          mOptEl.setAttribute('data-pt-model-choice', mOpt.id || 'default');
+          mOptEl.textContent = mOpt.label;
+          if ((threadUiState.selectedModel || '') === mOpt.id) {
+            mOptEl.selected = true;
           }
-          mBtn.addEventListener('click', function () {
-            threadUiState.selectedModel = mOpt.id;
-            renderMountedThreadSlots(true);
-          });
-          mdChips.appendChild(mBtn);
+          mdSel.appendChild(mOptEl);
         });
+        mdSel.value = threadUiState.selectedModel || '';
+        mdSel.addEventListener('change', function (ev) {
+          threadUiState.selectedModel = String((ev && ev.target && ev.target.value) || '');
+          renderMountedThreadSlots(true);
+        });
+        mdRowCtl.appendChild(mdSel);
       }
 
       var vmCtl = addFormRow('Runs on', 'data-pt-vm-picker');
