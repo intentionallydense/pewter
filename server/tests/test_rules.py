@@ -765,3 +765,41 @@ class LigandAndJobThreads(Sim):
                   thread=root["event_id"], to=(self.EMBER, self.FERN))
         self.assertEqual(self.jobs(self.FERN), [])
         self.assertEqual(JOB_HOP_LIMIT, 20)
+
+    def test_job_appservice_accounts_do_not_self_wake_or_rate_limit_ligand(self):
+        # WEFT starts a `#jobs` thread; `@job-honest-toad` and `@job-honest-toad-neon` post via appservice.
+        root = self.post(GEN, WEFT, "@ligand:ligand build Georgian orrery", mentions=[], to=(self.LIG, WEFT, BEE))
+        w0 = self.jobs(self.LIG)
+        self.assertEqual(len(w0), 1)
+        self.assertEqual(w0[0]["ligand"][0]["projects"], ["ligand"])
+
+        job_ev = {"event_id": "$job_as1", "type": JOB_TYPE, "state_key": root["event_id"], "sender": self.LIG,
+                  "content": {"session_id": "ses_toad", "project": "ligand", "state": "running",
+                              "pewter_user": f"@job-honest-toad{S}"}}
+        for a in (self.LIG, WEFT, BEE):
+            self.sync(a, {GEN: {"state": [job_ev]}})
+
+        coord_as = f"@job-honest-toad{S}"
+        peer_as = f"@job-honest-toad-neon{S}"
+        # Even 10 back-to-back posts from `@job-*` workers never fire an external wake to `@ligand`
+        # and never consume `@ligand`'s `RATE_N = 6 / 600s` non-human wake budget!
+        for k in range(10):
+            sp = coord_as if k % 2 == 0 else peer_as
+            self.post(GEN, sp, f"progress update {k}", mentions=[], thread=root["event_id"], to=(self.LIG,))
+            self.assertEqual(self.jobs(self.LIG), [], f"unexpected @ligand self-wake on @job-* post {k}")
+
+        # Meanwhile, `@job-honest-toad-neon` replying in WEFT's thread or mentioning BEE DOES wake WEFT and BEE!
+        self.post(GEN, peer_as, "@bee rendered final.png", mentions=[BEE], thread=root["event_id"],
+                  to=(self.LIG, WEFT, BEE))
+        by_agent = {j["agent"]: j for j in self.due()}
+        self.assertNotIn(self.LIG, by_agent)
+        self.assertIn("thread", by_agent[WEFT]["reasons"])
+        self.assertIn("mention", by_agent[BEE]["reasons"])
+
+        # And a fresh non-human `@ligand:ligand` spawn from WEFT immediately after 11 `@job-*` posts
+        # delivers right away with zero rate-limit hold (`held_before == 0`)!
+        self.post(GEN, WEFT, "@ligand:ligand next job", mentions=[], to=(self.LIG,))
+        w_next = self.jobs(self.LIG)
+        self.assertEqual(len(w_next), 1)
+        self.assertEqual(w_next[0].get("held_before", 0), 0)
+        self.assertEqual(w_next[0]["ligand"][0]["projects"], ["ligand"])

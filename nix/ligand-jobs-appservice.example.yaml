@@ -1,0 +1,36 @@
+# Continuwuity appservice registration for ligand #jobs worker accounts (`@job-*`).
+#
+# Why `sender_localpart: job` (and NEVER `ligand`):
+#   Continuwuity treats `sender_localpart` as an exclusive appservice shadow account
+#   (`src/service/appservice/registration_info.rs`). Keeping `sender_localpart: job`
+#   creates `@job:pewter.intentiondense.net` and leaves `@ligand:pewter.intentiondense.net`
+#   as a normal Matrix user with its existing access token and waker untouched.
+#
+# Why `regex` is anchored (`^...$`):
+#   Continuwuity compiles `namespaces.users` via Rust `RegexSet::new`, which matches
+#   substrings unless explicitly anchored.
+#
+# Why `url: null`:
+#   `@ligand`'s single waker already syncs `#jobs`, and ligand routes sibling crew wakes
+#   in-process (`member_posted`), so Continuwuity never needs to push transactions out.
+#
+# Generate tokens on tin (`openssl rand -hex 32`), store `as_token` in sops for ligand
+# (`pewter.appservice = {"token": "file:/run/credentials/ligand.service/pewter_as_token", "prefix": "job-"}`),
+# and register once in Continuwuity's `#admins` room:
+#
+#   !admin appservices register
+#   ```yaml
+#   <contents below>
+#   ```
+id: ligand-jobs
+url: null
+as_token: CHANGE_ME_random_64_hex
+hs_token: CHANGE_ME_random_64_hex
+sender_localpart: job
+rate_limited: false
+namespaces:
+  users:
+    - exclusive: true
+      regex: "^@job-[a-z0-9._=-]+:pewter\\.intentiondense\\.net$"
+  aliases: []
+  rooms: []

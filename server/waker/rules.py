@@ -385,6 +385,21 @@ class Engine:
             return bool(acfg["ligand"])
         return localpart(agent) == "ligand"
 
+    def _is_job_sender(self, agent: str, sender: str | None) -> bool:
+        """True when `sender` is an appservice `@job-*` worker puppet on the same homeserver as `agent`."""
+        if not isinstance(sender, str) or not sender.startswith("@") or ":" not in sender:
+            return False
+        acfg = self.cfg["agents"].get(agent) or {}
+        prefix = acfg.get("job_prefix", "job-")
+        if not isinstance(prefix, str) or not prefix:
+            return False
+        agent_hs = agent.split(":", 1)[1] if ":" in agent else ""
+        sender_hs = sender.split(":", 1)[1]
+        if agent_hs and sender_hs != agent_hs:
+            return False
+        lp = localpart(sender)
+        return lp.startswith(prefix) and len(lp) > len(prefix)
+
     def _hops(self, room, ev) -> int:
         """Memoised per event, so every agent's sync of the same event agrees."""
         eid = ev["event_id"]
@@ -437,10 +452,12 @@ class Engine:
         thread_root = rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else eid
         thread = room + "|" + rel["event_id"] if rel.get("rel_type") == "m.thread" and rel.get("event_id") else None
         job_scope = room + "|" + thread_root
-        if sender == agent:                 # own post never wakes self, and must not mark interleaved arrivals read
+        if sender == agent or (self._is_ligand_agent(agent) and self._is_job_sender(agent, sender)):
+            # own post (or ligand's own @job-* worker puppet) never wakes self or burns @ligand's
+            # non-human RATE_N wake budget; ligand routes sibling crew wakes internally (member_posted).
             if countable:                   # remember threads the agent posted in (threads) and started (roots)
                 A.setdefault("threads", {})[job_scope] = now
-                if not thread:
+                if not thread and sender == agent:
                     A.setdefault("roots", {})[job_scope] = now
             return
         if initial:
@@ -505,8 +522,13 @@ class Engine:
         if spawns:
             item["ligand"] = {"projects": spawns, "allowed": ligand_spawn_allowed(self.power(room, sender)),
                               "room": room, "event_id": eid, "sender": sender, "thread": thread_root}
-        # this message woke (or would wake) the agent: its next post anywhere continues the chain
-        self.s["carry"][agent] = {"h": hops, "at": now, "scope": job_scope}
+        # this message woke (or would wake) the agent: its next post anywhere continues the chain. Internal
+        # @job-* crew turns inside a running job thread count as 1 agent hop onto woken house reviewers
+        # (@weft/@mica) so multi-peer crew runs don't poison the reviewer's cross-room hop budget.
+        if thread and job_info and job_info.get("state") == "running" and self._is_job_sender(agent, sender):
+            self.s["carry"][agent] = {"h": min(hops, 1), "at": now, "scope": None}
+        else:
+            self.s["carry"][agent] = {"h": hops, "at": now, "scope": job_scope}
         sender_carry = self.s["carry"].get(sender)
         from_other_job = bool(
             sender_carry and sender_carry["at"] > now - CARRY_S

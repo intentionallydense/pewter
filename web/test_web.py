@@ -1634,8 +1634,169 @@ class PewterWebTests(unittest.TestCase):
                 console.error('MISSING_LIGAND_PEER_META_PILL', pill && pill.textContent);
                 process.exit(3);
               }
-              console.log('CLI_JOB_DISCOVERY_AND_SORT_OK');
-              process.exit(0);
+
+              // Verify `@job-*` appservice messages + job-bar crew member pills + `m.mentions.user_ids` enrichment:
+              // 1) `@job-honest-toad-neon` whose header displayname has NO parenthesized model gets a model-only pill (`gemini-4-neon`),
+              //    while a header displayname ending in `(Gemini Neon)` suppresses redundant duplicate model tags unless model changes!
+              // 2) `job.pewter_user` + `job.members[*].pewter_user` render `.pt-job-member-pill` crew pills in the job status bar,
+              //    and replying in the thread with `@neon` or `@job-honest-toad-neon` auto-populates `m.mentions.user_ids`!
+              const jobStateEv = {
+                getStateKey: () => '$cliUnpinned0Reply',
+                getSender: () => '@ligand:pewter.intentiondense.net',
+                getContent: () => ({
+                  session_id: 'ses_toad',
+                  project: 'ligand',
+                  state: 'running',
+                  model: 'claude-opus-5-6',
+                  pewter_user: '@job-honest-toad:pewter.intentiondense.net',
+                  members: [
+                    {
+                      name: 'neon',
+                      session: 'ses_neon',
+                      model: 'gemini-4-neon',
+                      state: 'working',
+                      pewter_user: '@job-honest-toad-neon:pewter.intentiondense.net'
+                    }
+                  ]
+                })
+              };
+              window.__pewterMatrixClient = {
+                getRoom: (rid) => rid === ROOM_ID ? {
+                  roomId: ROOM_ID,
+                  name: 'jobs',
+                  getCanonicalAlias: () => '#jobs:pewter.intentiondense.net',
+                  getJoinedMembers: () => [
+                    { userId: '@sylvia:pewter.intentiondense.net' },
+                    { userId: '@ligand:pewter.intentiondense.net' },
+                    { userId: '@job-honest-toad:pewter.intentiondense.net' },
+                    { userId: '@job-honest-toad-neon:pewter.intentiondense.net' }
+                  ],
+                  currentState: {
+                    getStateEvents: (t, sk) => {
+                      if (t !== 'net.intentiondense.pewter.job') return sk !== undefined ? null : [];
+                      if (sk !== undefined) return sk === '$cliUnpinned0Reply' ? jobStateEv : null;
+                      return [jobStateEv];
+                    }
+                  },
+                  findEventById: (eid) => {
+                    if (eid === '$jobAcctPlain') {
+                      return {
+                        getSender: () => '@job-honest-toad-neon:pewter.intentiondense.net',
+                        getContent: () => ({
+                          msgtype: 'm.text',
+                          body: 'Rendered preview.',
+                          'net.intentiondense.ligand': { session: 'ses_neon', handle: 'neon', model: 'gemini-4-neon' }
+                        })
+                      };
+                    }
+                    if (eid === '$jobAcctParenSame') {
+                      return {
+                        getSender: () => '@job-honest-toad-neon:pewter.intentiondense.net',
+                        getContent: () => ({
+                          msgtype: 'm.text',
+                          body: 'Same model in displayname.',
+                          'net.intentiondense.ligand': { session: 'ses_neon', handle: 'neon', model: 'gemini-4-neon' }
+                        })
+                      };
+                    }
+                    if (eid === '$jobAcctParenSwitched') {
+                      return {
+                        getSender: () => '@job-honest-toad-neon:pewter.intentiondense.net',
+                        getContent: () => ({
+                          msgtype: 'm.text',
+                          body: 'Switched to Carbon mid-job.',
+                          'net.intentiondense.ligand': { session: 'ses_neon', handle: 'neon', model: 'gemini-4-carbon' }
+                        })
+                      };
+                    }
+                    return null;
+                  },
+                } : null,
+              };
+
+              const mkJobMsg = (id, authorLabel) => {
+                const row = mkEl('div');
+                row.setAttribute('data-message-id', id);
+                const hdr = mkEl('div');
+                const auth = mkEl('span');
+                auth.textContent = authorLabel;
+                const t = mkEl('time');
+                t.textContent = '20:35';
+                hdr.appendChild(auth);
+                hdr.appendChild(t);
+                hdr.childNodes = hdr.children;
+                row.appendChild(hdr);
+                row.querySelector = (sel) => {
+                  if (sel === 'time') return t;
+                  if (sel === '[data-pewter-ligand-meta]') {
+                    return hdr.children.find(c => c.getAttribute && c.getAttribute('data-pewter-ligand-meta') === '1') || null;
+                  }
+                  return null;
+                };
+                return row;
+              };
+              const topbarSlot = mkEl('div');
+              topbarSlot.setAttribute('data-pewter-topbar-slot', ROOM_ID);
+              body.appendChild(topbarSlot);
+              const mPlain = mkJobMsg('$jobAcctPlain', 'honest-toad · neon');
+              const mParenSame = mkJobMsg('$jobAcctParenSame', 'honest-toad · neon (Gemini Neon)');
+              const mParenSwitched = mkJobMsg('$jobAcctParenSwitched', 'honest-toad · neon (Gemini Neon)');
+              global.document.querySelectorAll = (sel) => sel === '[data-message-id]' ? [mPlain, mParenSame, mParenSwitched] : origQSA(sel);
+              window.__pewterOpenThread(ROOM_ID, '$cliUnpinned0Reply');
+
+              setTimeout(() => {
+                const pPlain = mPlain.querySelector('[data-pewter-ligand-meta]');
+                const pSame = mParenSame.querySelector('[data-pewter-ligand-meta]');
+                const pSwitched = mParenSwitched.querySelector('[data-pewter-ligand-meta]');
+                if (!pPlain || pPlain.textContent !== 'gemini-4-neon') {
+                  console.error('BAD_JOB_ACCT_PLAIN_PILL', pPlain && pPlain.textContent);
+                  process.exit(4);
+                }
+                if (pSame) {
+                  console.error('REDUNDANT_JOB_ACCT_PAREN_PILL', pSame.textContent);
+                  process.exit(5);
+                }
+                if (!pSwitched || pSwitched.textContent !== 'gemini-4-carbon') {
+                  console.error('MISSING_SWITCHED_MODEL_PILL', pSwitched && pSwitched.textContent);
+                  process.exit(6);
+                }
+
+                // Crew member pills in topbar slot: `@honest-toad` + `@neon`
+                const findCrewPills = (root) => {
+                  const acc = [];
+                  const walk = (n) => {
+                    if (!n) return;
+                    if (n.getAttribute && n.getAttribute('data-pt-job-member')) acc.push(n);
+                    (n.children || []).forEach(walk);
+                  };
+                  walk(root);
+                  return acc;
+                };
+                const crewPills = findCrewPills(topbarSlot);
+                if (
+                  crewPills.length !== 2 ||
+                  crewPills[0].getAttribute('data-mxid') !== '@job-honest-toad:pewter.intentiondense.net' ||
+                  crewPills[1].getAttribute('data-mxid') !== '@job-honest-toad-neon:pewter.intentiondense.net'
+                ) {
+                  console.error('BAD_CREW_MEMBER_PILLS', crewPills.map(p => ({ m: p.getAttribute('data-pt-job-member'), x: p.getAttribute('data-mxid') })));
+                  process.exit(7);
+                }
+
+                // Replying inside the job thread with `@neon` auto-enriches `m.mentions.user_ids`!
+                const replyContent = { msgtype: 'm.text', body: 'nice gears @neon — also @job-honest-toad please check' };
+                const tid = window.__pewterSendThreadId(ROOM_ID, 'm.room.message', replyContent);
+                const uids = (replyContent['m.mentions'] && replyContent['m.mentions'].user_ids) || [];
+                if (
+                  tid !== '$cliUnpinned0Reply' ||
+                  !uids.includes('@job-honest-toad-neon:pewter.intentiondense.net') ||
+                  !uids.includes('@job-honest-toad:pewter.intentiondense.net')
+                ) {
+                  console.error('BAD_JOB_THREAD_MENTION_ENRICH', { tid, replyContent });
+                  process.exit(8);
+                }
+                console.log('CLI_JOB_DISCOVERY_AND_SORT_OK');
+                process.exit(0);
+              }, 60);
             }, 60);
           }, 120);
           """.replace("__INIT_PATH__", json.dumps(str(init_path)))

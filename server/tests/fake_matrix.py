@@ -223,18 +223,20 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n)) if n else {}
         tok = (self.headers.get("Authorization") or "")[7:]
+        p = unquote(url.path)
+        if not p.startswith("/_matrix/client/v3/"):
+            return self.err(404, "M_UNRECOGNIZED", "no")
+        p = p[len("/_matrix/client/v3"):]
         if tok in F.as_tokens:
             me, is_as = qs.get("user_id"), True
+            if not me and p == "/register" and method == "POST":
+                me = f"@job:{SERVER}"
             if not me:
                 return self.err(400, "M_MISSING_PARAM", "appservice needs user_id")
         elif tok in F.tokens:
             me, is_as = F.tokens[tok], False
         else:
             return self.err(401, "M_UNKNOWN_TOKEN", "bad token")
-        p = unquote(url.path)
-        if not p.startswith("/_matrix/client/v3/"):
-            return self.err(404, "M_UNRECOGNIZED", "no")
-        p = p[len("/_matrix/client/v3"):]
         route = lambda pat: re.fullmatch(pat, p)
 
         def room_ok(rid):
@@ -246,6 +248,34 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             return True
 
+        if p == "/register" and method == "POST":
+            if not is_as or body.get("type") != "m.login.application_service":
+                return self.err(403, "M_FORBIDDEN", "registration disabled")
+            uname = str(body.get("username") or "").strip()
+            if not uname:
+                return self.err(400, "M_INVALID_USERNAME", "missing username")
+            uid = f"@{uname}:{SERVER}"
+            if uid in set(F.tokens.values()) | getattr(F, "as_users", set()):
+                return self.err(400, "M_USER_IN_USE", "user in use")
+            F.as_users = getattr(F, "as_users", set()) | {uid}
+            return self.reply(200, {"user_id": uid})
+        if (m := route(r"/profile/([^/]+)/displayname")) and method == "PUT":
+            uid = m.group(1)
+            if uid != me:
+                return self.err(403, "M_FORBIDDEN", "not yours")
+            F.profiles = getattr(F, "profiles", {})
+            F.profiles[uid] = str(body.get("displayname") or "")
+            for r in F.rooms.values():
+                if uid in r["members"]:
+                    F._member(next(k for k, v in F.rooms.items() if v is r), uid, "join")
+            return self.reply(200, {})
+        if (m := route(r"/rooms/([^/]+)/leave")) and method == "POST":
+            rid = m.group(1)
+            if not room_ok(rid):
+                return
+            F.rooms[rid]["members"].discard(me)
+            F._member(rid, me, "leave")
+            return self.reply(200, {})
         if p == "/account/whoami":
             return self.reply(200, {"user_id": me})
         if p == "/sync":

@@ -202,5 +202,10 @@ curl -sS -X PUT "${auth[@]}" -d '{"algorithm":"m.megolm.v1.aes-sha2"}' \
   `trusted_private_chat`).
 - Letters import: `importer/letters_to_matrix.py --admin @admin:pewter.intentiondense.net ...` reuses
   the `#founders` from step 5 (or creates it as the admin with the same override), never as whoever sorts first.
+- `#jobs` per-agent accounts (`@job-<slug>` / `@job-<slug>-<peer>`): see `nix/ligand-jobs-appservice.example.yaml`.
+  Generate `as_token` and `hs_token` (`openssl rand -hex 32`), store `as_token` in `sops` for `ligand`
+  (`pewter.appservice = {"token": "file:...", "prefix": "job-"}`), and register once in `#admins` with
+  `!admin appservices register` + a fenced `yaml` block (`sender_localpart: job`, `url: null`, anchored
+  `^@job-[a-z0-9._=-]+:pewter\.intentiondense\.net$` so `@ligand` stays a normal user).
 - Phase 2 (pewter-identity deployed): only then add `pewter_registration_token` to sops and uncomment
   `registration_token_file` + the credential in `pewter.nix`; pewter-identity is its only holder.

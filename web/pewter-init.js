@@ -1044,6 +1044,7 @@
     var trimmed = String(text || '').trim();
     if (!trimmed) return false;
     var shouldSubmit = !!(opts && opts.submit);
+    var trailingSpace = !!(opts && opts.trailingSpace);
     recordRecentLocalDictation(trimmed);
 
     var threadInput = getActiveThreadInput();
@@ -1056,10 +1057,10 @@
       var before = curVal.slice(0, start);
       var after = curVal.slice(end);
       var padBefore = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-      var padAfter = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+      var padAfter = (trailingSpace && !/^\s/.test(after)) || (after.length > 0 && !/^\s/.test(after)) ? ' ' : '';
       var piece = padBefore + trimmed + padAfter;
       threadInput.value = before + piece + after;
-      var caret = before.length + padBefore.length + trimmed.length;
+      var caret = before.length + padBefore.length + trimmed.length + (trailingSpace && padAfter ? 1 : 0);
       try {
         threadInput.focus();
         if (typeof threadInput.setSelectionRange === 'function') {
@@ -1084,7 +1085,7 @@
       existingText += existingStrings[i].textContent || '';
     }
     var needsSpace = existingText.length > 0 && !/\s$/.test(existingText);
-    var toInsert = (needsSpace ? ' ' : '') + trimmed;
+    var toInsert = (needsSpace ? ' ' : '') + trimmed + (trailingSpace ? ' ' : '');
 
     ed.focus();
     var leaves = ed.querySelectorAll('[data-slate-string], [data-slate-zero-width]');
@@ -2053,6 +2054,13 @@
         '.pt-job-vm[data-vm-state="stopped"]::before{background:transparent;box-shadow:inset 0 0 0 .09375rem currentColor;}',
       '.pt-job-metrics{flex:1 1 0;min-width:0;padding-left:.125rem;font-size:.75rem;font-variant-numeric:tabular-nums;' +
         'color:color-mix(in srgb,var(--pt-on-surface) 72%,transparent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-job-crew{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.25rem;min-width:0;}',
+      '.pt-job-member-pill{display:inline-flex;align-items:center;gap:.3125rem;height:1.4375rem;padding:0 .5rem 0 .4375rem;' +
+        'border:none;border-radius:9999px;background:var(--pt-sv);color:var(--pt-on-sv);font-family:var(--pt-mono);' +
+        'font-size:.6875rem;line-height:1.25rem;font-weight:500;white-space:nowrap;cursor:pointer;' +
+        'box-shadow:inset 0 0 0 1px var(--pt-sv-line);transition:background-color .12s ease,color .12s ease;}',
+      '.pt-job-member-pill:hover,.pt-job-member-pill:focus-visible{background:var(--pt-sv-hover);color:var(--pt-primary);outline:none;}',
+      '.pt-job-member-pill:disabled{opacity:.5;cursor:default;}',
       '.pt-job-controls{flex:none;display:inline-flex;align-items:center;gap:.375rem;margin-left:auto;}',
       '.pt-job-btn{display:inline-flex;align-items:center;justify-content:center;height:1.625rem;' +
         'padding:0 .6875rem;border-radius:.375rem;font-size:.75rem;line-height:1rem;font-weight:600;white-space:nowrap;' +
@@ -2340,6 +2348,14 @@
 
   function isLigandMemberId(uid) {
     return typeof uid === 'string' && /^@ligand(?:-[^:]+)?:/i.test(uid);
+  }
+
+  function isJobAccountId(uid) {
+    return typeof uid === 'string' && /^@job-[a-z0-9._=-]+:/i.test(uid);
+  }
+
+  function isLigandOrJobSenderId(uid) {
+    return isLigandMemberId(uid) || isJobAccountId(uid);
   }
 
   function isJobsAliasOrName(s) {
@@ -3056,7 +3072,7 @@
           jobsTouched = true;
           roomDirty = true;
         } else if (ev.type === 'm.room.message' && ev.content) {
-          if (ev.event_id && ev.content['net.intentiondense.ligand'] && (!ev.sender || isLigandMemberId(ev.sender))) {
+          if (ev.event_id && ev.content['net.intentiondense.ligand'] && (!ev.sender || isLigandOrJobSenderId(ev.sender))) {
             eventByIdCache.set(rid + '|' + ev.event_id, ev);
           }
           var rel = ev.content['m.relates_to'];
@@ -3363,8 +3379,144 @@
       });
   }
 
+  function extractMemberMxid(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    var raw = obj.pewter_user || obj.mxid || obj.user_id || '';
+    return typeof raw === 'string' && raw.charAt(0) === '@' && raw.indexOf(':') > 1 ? raw.trim() : '';
+  }
+
+  function mxidLocalpart(mxid) {
+    if (typeof mxid !== 'string' || mxid.charAt(0) !== '@') return '';
+    var idx = mxid.indexOf(':');
+    return idx > 1 ? mxid.slice(1, idx) : mxid.slice(1);
+  }
+
+  function collectJobCrewEntries(job, uiState) {
+    if (!job || typeof job !== 'object') return [];
+    var out = [];
+    var seenMxids = Object.create(null);
+    var seenSessions = Object.create(null);
+    var coordMxid = extractMemberMxid(job);
+    var coordSid = typeof job.session_id === 'string' ? job.session_id : '';
+    var members = Array.isArray(job.members) ? job.members : [];
+    var coordInMembers = false;
+    for (var i = 0; i < members.length; i += 1) {
+      var m0 = members[i];
+      if (!m0 || typeof m0 !== 'object') continue;
+      var m0Mxid = extractMemberMxid(m0);
+      if ((coordMxid && m0Mxid === coordMxid) || (coordSid && m0.session === coordSid)) {
+        coordInMembers = true;
+        break;
+      }
+    }
+    if (coordMxid && !coordInMembers) {
+      var coordLp = mxidLocalpart(coordMxid);
+      var coordShort = coordLp.replace(/^job-/, '') || 'coordinator';
+      seenMxids[coordMxid] = true;
+      if (coordSid) seenSessions[coordSid] = true;
+      out.push({
+        name: coordShort,
+        mxid: coordMxid,
+        localpart: coordLp,
+        model: typeof job.model === 'string' ? job.model : '',
+        state: uiState || normalizedJobUiState(job),
+        tokens: typeof job.tokens_used === 'number' ? job.tokens_used : null,
+        isCoord: true,
+      });
+    }
+    for (var j = 0; j < members.length; j += 1) {
+      var m = members[j];
+      if (!m || typeof m !== 'object') continue;
+      var mxid = extractMemberMxid(m);
+      var sid = typeof m.session === 'string' ? m.session : '';
+      if ((mxid && seenMxids[mxid]) || (sid && seenSessions[sid])) continue;
+      if (mxid) seenMxids[mxid] = true;
+      if (sid) seenSessions[sid] = true;
+      var lp = mxid ? mxidLocalpart(mxid) : '';
+      var rawName = typeof m.name === 'string' && m.name.trim() ? m.name.trim() : lp.replace(/^job-/, '') || 'agent';
+      var rawState = typeof m.state === 'string' ? m.state.trim().toLowerCase() : '';
+      var dotState =
+        rawState === 'working' || rawState === 'running'
+          ? 'running'
+          : rawState === 'ended' || rawState === 'done'
+            ? 'done'
+            : rawState === 'failed' || rawState === 'error'
+              ? 'failed'
+              : 'waiting';
+      out.push({
+        name: rawName,
+        mxid: mxid,
+        localpart: lp,
+        model: typeof m.model === 'string' ? m.model : '',
+        state: rawState || dotState,
+        dotState: dotState,
+        tokens: typeof m.tokens === 'number' ? m.tokens : null,
+        isCoord: Boolean(coordSid && sid === coordSid),
+      });
+    }
+    return out;
+  }
+
+  function enrichJobThreadMentions(roomId, rootId, content) {
+    if (!roomId || !rootId || !content || typeof content.body !== 'string') return;
+    var body = content.body;
+    if (body.indexOf('@') === -1) return;
+    var tokenRe = /(?:^|[^\w@])@([a-z0-9._=-]{1,64})(?![\w:-])/gi;
+    var found = Object.create(null);
+    var match;
+    while ((match = tokenRe.exec(body)) !== null) {
+      found[match[1].toLowerCase()] = true;
+    }
+    var keys = Object.keys(found);
+    if (keys.length === 0) return;
+
+    var resolved = [];
+    var job = getJobStateForThread(roomId, rootId);
+    var crew = collectJobCrewEntries(job);
+    for (var i = 0; i < crew.length; i += 1) {
+      var c = crew[i];
+      if (!c.mxid || c.state === 'ended' || c.state === 'done') continue;
+      if (
+        (c.localpart && found[c.localpart.toLowerCase()]) ||
+        (c.name && found[c.name.toLowerCase()])
+      ) {
+        if (resolved.indexOf(c.mxid) === -1) resolved.push(c.mxid);
+      }
+    }
+    var cached = roomMembersCache.get(roomId);
+    if (cached) {
+      cached.forEach(function (_v, uid) {
+        if (!isJobAccountId(uid)) return;
+        var lp = mxidLocalpart(uid).toLowerCase();
+        if (lp && found[lp] && resolved.indexOf(uid) === -1) resolved.push(uid);
+      });
+    }
+    var cli = window.__pewterMatrixClient;
+    var room = cli && typeof cli.getRoom === 'function' ? cli.getRoom(roomId) : null;
+    if (room && typeof room.getJoinedMembers === 'function') {
+      var jms = room.getJoinedMembers() || [];
+      for (var k = 0; k < jms.length; k += 1) {
+        var uid = jms[k] && (jms[k].userId || jms[k].user_id);
+        if (!isJobAccountId(uid)) continue;
+        var jlp = mxidLocalpart(uid).toLowerCase();
+        if (jlp && found[jlp] && resolved.indexOf(uid) === -1) resolved.push(uid);
+      }
+    }
+    if (resolved.length === 0) return;
+    var curMentions =
+      content['m.mentions'] && typeof content['m.mentions'] === 'object' ? content['m.mentions'] : {};
+    var curUsers = Array.isArray(curMentions.user_ids) ? curMentions.user_ids.slice() : [];
+    for (var r = 0; r < resolved.length; r += 1) {
+      if (curUsers.indexOf(resolved[r]) === -1) curUsers.push(resolved[r]);
+    }
+    content['m.mentions'] = Object.assign({}, curMentions, { user_ids: curUsers });
+  }
+
   window.__pewterSendThreadId = function (roomId, evType, content) {
     var activeRoot = window.__pewterActiveRootId(roomId);
+    if (activeRoot && evType === 'm.room.message' && content && typeof content === 'object' && isJobsRoom(roomId)) {
+      enrichJobThreadMentions(roomId, activeRoot, content);
+    }
     if (
       !activeRoot &&
       evType === 'm.room.message' &&
@@ -3801,11 +3953,12 @@
   }
 
   function formatJobMembersTooltip(job) {
-    if (!job || !Array.isArray(job.members) || job.members.length === 0) return '';
-    return job.members
+    var crew = collectJobCrewEntries(job);
+    if (crew.length === 0) return '';
+    return crew
       .map(function (m) {
-        if (!m || typeof m !== 'object') return '';
         var bits = [m.name || 'agent'];
+        if (m.mxid) bits.push(m.mxid);
         if (m.model) bits.push(m.model);
         if (m.state) bits.push(m.state);
         if (typeof m.tokens === 'number') bits.push(formatCompactTokens(m.tokens) + ' tok');
@@ -3973,6 +4126,47 @@
 
     var summary = formatJobMetricsSummary(job, uiState);
     var tip = formatJobMembersTooltip(job);
+    var crewEntries = collectJobCrewEntries(job, uiState);
+    var hasCrewMxid = crewEntries.some(function (c) {
+      return Boolean(c.mxid);
+    });
+    if (hasCrewMxid || crewEntries.length > 0) {
+      var crewWrap = document.createElement('div');
+      crewWrap.className = 'pt-job-crew';
+      crewWrap.setAttribute('data-pt-job-crew', '1');
+      crewEntries.forEach(function (entry) {
+        var mPill = document.createElement('button');
+        mPill.type = 'button';
+        mPill.className = 'pt-job-member-pill';
+        var pillDotState = entry.dotState || (entry.state === 'running' || entry.state === 'working' ? 'running' : entry.state === 'done' || entry.state === 'ended' ? 'done' : 'waiting');
+        var isEnded = entry.state === 'ended' || entry.state === 'done' || uiState === 'done';
+        mPill.setAttribute('data-pt-job-member', entry.name);
+        if (entry.mxid) mPill.setAttribute('data-mxid', entry.mxid);
+        mPill.setAttribute('data-state', pillDotState);
+        mPill.disabled = isEnded;
+        var mDot = document.createElement('span');
+        mDot.className = 'pewter-job-dot';
+        mDot.setAttribute('data-state', pillDotState);
+        var mText = document.createElement('span');
+        mText.textContent = '@' + entry.name;
+        mPill.appendChild(mDot);
+        mPill.appendChild(mText);
+        var tBits = [entry.name];
+        if (entry.mxid) tBits.push(entry.mxid);
+        if (entry.model) tBits.push(entry.model);
+        if (entry.state) tBits.push(entry.state);
+        if (!isEnded) tBits.push('click to mention');
+        mPill.title = tBits.join(' · ');
+        if (!isEnded) {
+          mPill.addEventListener('click', function () {
+            var mentionToken = entry.localpart ? '@' + entry.localpart : '@' + entry.name;
+            insertDictatedText(mentionToken, { submit: false, trailingSpace: true });
+          });
+        }
+        crewWrap.appendChild(mPill);
+      });
+      bar.appendChild(crewWrap);
+    }
     if (summary || tip) {
       var met = document.createElement('span');
       met.className = 'pt-job-metrics';
@@ -4725,6 +4919,13 @@
     var jobVmInfo = job ? formatJobVmInfo(job) : null;
     var jobBackendInfo = job ? formatJobBackendInfo(job) : null;
     var jobModelId = job && typeof job.model === 'string' ? job.model : '';
+    var jobCrewSig = job
+      ? collectJobCrewEntries(job, jobUi)
+          .map(function (c) {
+            return [c.name, c.mxid, c.model, c.state].join(':');
+          })
+          .join(',')
+      : '';
     var sig = [
       mode,
       roomId,
@@ -4737,6 +4938,7 @@
       listTotal,
       jobUi,
       jobMetrics,
+      jobCrewSig,
       jobFolder,
       jobVmInfo ? jobVmInfo.sig : '',
       jobBackendInfo ? jobBackendInfo.id : '',
@@ -5927,17 +6129,20 @@
         content = typeof mxEv.getContent === 'function' ? mxEv.getContent() : mxEv.content;
       }
     }
-    if (sender && !isLigandMemberId(sender)) return null;
+    if (sender && !isLigandOrJobSenderId(sender)) return null;
     var lig = content && content['net.intentiondense.ligand'];
     if (!lig || typeof lig !== 'object') return null;
     var handle = typeof lig.handle === 'string' ? lig.handle.trim() : '';
     var model = typeof lig.model === 'string' ? lig.model.trim() : '';
     if (!handle && !model) return null;
+    var jobAccount = Boolean(sender && isJobAccountId(sender));
     return {
+      sender: sender || '',
+      isJobAccount: jobAccount,
       handle: handle,
       model: model,
       session: typeof lig.session === 'string' ? lig.session.trim() : '',
-      label: handle && model ? handle + ' · ' + model : handle || model,
+      label: jobAccount ? model || handle : handle && model ? handle + ' · ' + model : handle || model,
     };
   }
 
@@ -6057,10 +6262,38 @@
               prevLigandSig = '';
               if (existingLigTag) existingLigTag.remove();
             } else {
-              var ligSig = (ligMeta.handle || '') + '|' + (ligMeta.model || '');
+              var ligSig = (ligMeta.sender || '') + '|' + (ligMeta.handle || '') + '|' + (ligMeta.model || '');
               var timeEl = msgEl.querySelector('time');
               var hdrHost = timeEl && timeEl.parentNode ? timeEl.parentNode : null;
-              var needTag = Boolean(hdrHost) || ligSig !== prevLigandSig;
+              var hdrShowsModel = false;
+              if (hdrHost && ligMeta.isJobAccount && ligMeta.model) {
+                var hdrText = '';
+                var hKids = hdrHost.childNodes || [];
+                for (var hk = 0; hk < hKids.length; hk += 1) {
+                  var hn = hKids[hk];
+                  if (hn === timeEl) continue;
+                  if (hn && hn.getAttribute && hn.getAttribute('data-pewter-ligand-meta') === '1') continue;
+                  hdrText += ' ' + String((hn && hn.textContent) || '');
+                }
+                var normModel = ligMeta.model.toLowerCase();
+                if (hdrText.toLowerCase().indexOf(normModel) !== -1) {
+                  hdrShowsModel = true;
+                } else {
+                  var parenMatch = hdrText.match(/\(([^()]+)\)\s*$/);
+                  if (parenMatch) {
+                    var pWords = parenMatch[1].toLowerCase().match(/[a-z0-9]+/g) || [];
+                    if (
+                      pWords.length > 0 &&
+                      pWords.every(function (w) {
+                        return normModel.indexOf(w) !== -1;
+                      })
+                    ) {
+                      hdrShowsModel = true;
+                    }
+                  }
+                }
+              }
+              var needTag = hdrHost ? !hdrShowsModel : ligSig !== prevLigandSig;
               prevLigandSig = ligSig;
               if (!needTag) {
                 if (existingLigTag) existingLigTag.remove();

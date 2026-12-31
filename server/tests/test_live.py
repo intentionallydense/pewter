@@ -419,6 +419,34 @@ class Importer(Live):
         self.assertEqual([(l["id"], l["body"]) for l in ls], [(7, "line one\n--- not a header"), (8, "reply")])
         self.assertEqual(ls[0]["attachments"][0]["bytes"], 142 * 1024)
 
+    def test_job_appservice_register_post_mention_and_leave(self):
+        self.F.as_tokens.add("as_jobs")
+        # Register `@job-honest-toad-neon` without `?user_id=` (as Continuwuity auth.rs allows)
+        reg = wm.Matrix(self.url, "as_jobs")
+        created = reg.call("POST", "/register", {"type": "m.login.application_service", "username": "job-honest-toad-neon"})
+        uid = created["user_id"]
+        self.assertEqual(uid, f"@job-honest-toad-neon:{SERVER}")
+        with self.assertRaises(wm.MatrixError) as cm:
+            reg.call("POST", "/register", {"type": "m.login.application_service", "username": "job-honest-toad-neon"})
+        self.assertEqual(cm.exception.errcode, "M_USER_IN_USE")
+
+        as_neon = wm.Matrix(self.url, "as_jobs", as_user=uid)
+        as_neon.call("PUT", f"/profile/{wm.q(uid)}/displayname", {"displayname": "honest-toad · neon (Gemini Neon)"})
+        wm.Matrix(self.url, self.tadm).call("POST", f"/rooms/{wm.q(self.gen)}/invite", {"user_id": uid})
+        as_neon.call("POST", f"/join/{wm.q(self.gen)}", {})
+        as_neon.call("PUT", f"/rooms/{wm.q(self.gen)}/send/m.room.message/txn-neon-1",
+                     {"msgtype": "m.text", "body": "Rendered Georgian orrery.",
+                      "net.intentiondense.ligand": {"handle": "neon", "model": "gemini-4-neon"}})
+
+        # CLI `pewter read` formats `@job-*` + `[neon · gemini-4-neon]`, and `pewter post` resolves `@job-honest-toad-neon` into `m.mentions`!
+        out = self.cli(self.tbee, "read", "general", "--limit", "1")
+        self.assertIn(f"{uid} [neon · gemini-4-neon]", out)
+        self.cli(self.tadm, "post", "general", "great work @job-honest-toad-neon")
+        self.assertEqual(self.F.rooms[self.gen]["events"][-1]["content"]["m.mentions"]["user_ids"], [uid])
+
+        as_neon.call("POST", f"/rooms/{wm.q(self.gen)}/leave", {})
+        self.assertNotIn(uid, self.F.rooms[self.gen]["members"])
+
 
 class IPv4First(unittest.TestCase):
     """Mica #529 item 5: A before AAAA, in both the waker's client and the standalone CLI."""
