@@ -3069,7 +3069,7 @@
             projRec.projects[0].name) ||
           'ligand';
         var bk =
-          (threadUiState.selectedVm || threadUiState.selectedFolder) &&
+          threadUiState.selectedFolder &&
           (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy')
             ? ''
             : threadUiState.selectedBackend;
@@ -4377,7 +4377,7 @@
       var bkChips = document.createElement('div');
       bkChips.className = 'pt-starter-chips';
       bkChips.style.marginTop = '0';
-      var sandboxLocked = Boolean(threadUiState.selectedVm || threadUiState.selectedFolder);
+      var sandboxLocked = Boolean(threadUiState.selectedFolder);
       [
         { id: '', label: 'Default' },
         { id: 'cc', label: 'Claude Code', unsandboxedOnly: true },
@@ -4393,7 +4393,7 @@
         bBtn.textContent = opt.label;
         if (opt.unsandboxedOnly && sandboxLocked) {
           bBtn.disabled = true;
-          bBtn.title = 'Claude Code & Antigravity run unsandboxed only (disable Throwaway VM / ~/ folder first)';
+          bBtn.title = 'Claude Code & Antigravity cannot combine with a custom ~/ folder sandbox';
         }
         bBtn.addEventListener('click', function () {
           threadUiState.selectedBackend = opt.id;
@@ -4429,9 +4429,6 @@
         if (threadUiState.selectedVm) {
           threadUiState.selectedFolder = '';
           threadUiState.folderBrowserOpen = false;
-          if (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy') {
-            threadUiState.selectedBackend = '';
-          }
         }
         renderMountedThreadSlots(true);
       });

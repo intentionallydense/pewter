@@ -1069,6 +1069,23 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_VM_MESSAGE_CONTENT_KEYS', bareVmMsg);
             process.exit(10);
           }
+          // Verify Claude Code & Antigravity backends combine cleanly with Throwaway VM!
+          const ccOnVmChoice = createSlot.querySelector('[data-pt-backend-choice="cc"]');
+          if (!ccOnVmChoice || ccOnVmChoice.disabled) {
+            console.error('CC_SHOULD_BE_ENABLED_ON_THROWAWAY_VM');
+            process.exit(10);
+          }
+          ccOnVmChoice.click();
+          const ccVmMsg = { msgtype: 'm.text', body: 'check lean proof' };
+          window.__pewterSendThreadId(ROOM_ID, 'm.room.message', ccVmMsg);
+          if (
+            ccVmMsg['net.intentiondense.pewter.vm'] !== true ||
+            ccVmMsg.body !== '@ligand:ligand cc check lean proof'
+          ) {
+            console.error('BAD_CC_ON_VM_MSG', ccVmMsg);
+            process.exit(10);
+          }
+          createSlot.querySelector('[data-pt-backend-choice="default"]').click();
           // Toggle VM back off to verify Backend selector (cc / agy / native) and ~/ folder picker flows
           createSlot.querySelector('[data-pt-vm-toggle]').click();
 
