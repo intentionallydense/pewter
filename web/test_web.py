@@ -619,6 +619,8 @@ class PewterWebTests(unittest.TestCase):
           ['cinny_access_token', 'tok_jobs'],
           ['cinny_user_id', '@sylvia:pewter.intentiondense.net'],
           ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+          // A non-empty seen map (returning user) so $root1's newer @ligand reply counts as unread.
+          ['pewter_thread_seen_v1:@sylvia:pewter.intentiondense.net', JSON.stringify({ '$olderThread': 1 })],
         ]);
         window.localStorage = {
           get length() { return store.size; },
@@ -885,13 +887,23 @@ class PewterWebTests(unittest.TestCase):
           }
           const cardBtn = allCards[0];
           if (!cardBtn) { console.error('NO_THREAD_CARD'); process.exit(2); }
-          // Sidebar card includes #jobs waiting dot + VM micro-chip while keeping children[0] as title span
+          // Sidebar card includes #jobs waiting dot + VM micro-chip while keeping children[0] as title span.
+          // The boilerplate `@ligand:<project>` mention is stripped from the title, a live VM marks its chip
+          // `data-live`, and unread replies show as a filled count badge (no second, ambiguous dot).
+          const vmChip = cardBtn.querySelector('.pewter-job-vm-chip');
+          const countBadge = cardBtn.querySelector('.pewter-thread-count');
           if (
-            !cardBtn.children[0].textContent.includes('Fix preview refresh') ||
+            cardBtn.children[0].textContent !== 'Fix preview refresh' ||
             !cardBtn.querySelector('.pewter-job-dot') ||
-            !cardBtn.querySelector('.pewter-job-vm-chip')
+            !vmChip ||
+            vmChip.getAttribute('data-pt-sidebar-vm') !== 'running' ||
+            vmChip.getAttribute('data-live') !== '1' ||
+            !countBadge ||
+            countBadge.textContent !== '3' ||
+            countBadge.getAttribute('data-unread') !== '1' ||
+            cardBtn.querySelector('.pewter-thread-dot')
           ) {
-            console.error('BAD_SIDEBAR_JOB_CARD', cardBtn.children.map(c => c.className));
+            console.error('BAD_SIDEBAR_JOB_CARD', cardBtn.children.map(c => c.className + JSON.stringify(Array.from(c.attributes)) + ':' + c.textContent));
             process.exit(3);
           }
 
@@ -925,7 +937,8 @@ class PewterWebTests(unittest.TestCase):
           const vmBadge = jobBar && jobBar.querySelector('.pt-job-vm');
           if (
             !jobBar ||
-            !jobBar.textContent.includes('Turn done · waiting for you') ||
+            !jobBar.textContent.includes('Waiting for you') ||
+            !statusPill.title.includes('Turn done, waiting for your reply') ||
             !jobBar.textContent.includes('VM up 41m · €0.002') ||
             !jobBar.textContent.includes('2 of 4 agents · 1.2M / 5M tokens') ||
             jobBar.textContent.includes('@ligand:ligand') ||
@@ -951,7 +964,27 @@ class PewterWebTests(unittest.TestCase):
             console.error('MISSING_IN_THREAD_PIN_BANNER', pinBar && pinBar.textContent);
             process.exit(6);
           }
+          // Expanded single pin: the head only labels the banner (body already carries the text) and holds Unpin.
+          const pinLead = pinBar.querySelector('[data-pt-pin-lead="1"]');
+          if (
+            pinBar.getAttribute('data-expanded') !== '1' ||
+            !pinLead ||
+            pinLead.textContent !== 'Pinned' ||
+            !pinBar.querySelector('.pt-pin-head').querySelector('[data-pt-unpin-event="$statusPin1"]')
+          ) {
+            console.error('BAD_EXPANDED_PIN_HEAD', pinLead && pinLead.textContent);
+            process.exit(6);
+          }
           topSlot.querySelector('[data-pt-pin-toggle="1"]').click();
+          const collapsedLead = topSlot.querySelector('[data-pt-pin-lead="1"]');
+          if (
+            !collapsedLead ||
+            !collapsedLead.textContent.includes('Status — Preview refresh') ||
+            topSlot.querySelector('[data-pt-unpin-event="$statusPin1"]')
+          ) {
+            console.error('BAD_COLLAPSED_PIN_HEAD', collapsedLead && collapsedLead.textContent);
+            process.exit(6);
+          }
           if (topSlot.querySelector('[data-pt-pin-body="1"]')) {
             console.error('PIN_BANNER_COLLAPSE_FAILED');
             process.exit(6);
@@ -1008,7 +1041,7 @@ class PewterWebTests(unittest.TestCase):
           }
 
           // Verify non-swarm VM peer crew (no swarm_id, coordinator waiting while 1 of 2 peers is working)
-          // renders as "Working" + "1 of 2 peers" instead of falsely showing "Turn done · waiting for you"!
+          // renders as "Working" + "1 of 2 peers" instead of falsely showing "Waiting for you"!
           let fakeJobCurrent = {
             session_id: 'ses_crew1',
             project: 'ligand',
@@ -1034,7 +1067,7 @@ class PewterWebTests(unittest.TestCase):
           if (
             !crewBar ||
             !crewBar.textContent.includes('Working') ||
-            crewBar.textContent.includes('Turn done') ||
+            crewBar.textContent.includes('Waiting for you') ||
             !crewBar.textContent.includes('1 of 2 peers')
           ) {
             console.error('BAD_CREW_PEER_WORKING_BAR', crewBar && crewBar.textContent);
@@ -1050,6 +1083,25 @@ class PewterWebTests(unittest.TestCase):
             console.error('BAD_CREATE_SLOT');
             process.exit(10);
           }
+          // The new-job form is ONE flat card of label/control rows (no boxes nested inside boxes).
+          // (The default native backend lists no models here, so the Model row only appears once Claude Code is picked.)
+          const formRows = createSlot.querySelectorAll('.pt-form-row');
+          if (
+            formRows.length !== 4 ||
+            formRows.some(r => r.children.length !== 2 || r.children[0].className !== 'pt-form-label' || r.children[1].className !== 'pt-form-ctl') ||
+            formRows.map(r => r.children[0].textContent).join('|') !== 'Project|Backend|Runs on|Folder' ||
+            !createSlot.querySelector('[data-pt-project-picker]') ||
+            !createSlot.querySelector('[data-pt-backend-picker]') ||
+            createSlot.querySelector('[data-pt-model-picker]') ||
+            !createSlot.querySelector('[data-pt-vm-picker]') ||
+            !createSlot.querySelector('[data-pt-folder-picker]') ||
+            createSlot.querySelector('.pt-folder-box') ||
+            createSlot.querySelector('[data-pt-vm-choice="local"]').getAttribute('aria-pressed') !== 'true' ||
+            createSlot.querySelector('[data-pt-vm-choice="vm"]').getAttribute('aria-pressed') !== 'false'
+          ) {
+            console.error('BAD_JOB_FORM_LAYOUT', formRows.map(r => r.children[0].textContent));
+            process.exit(10);
+          }
           // Verify Throwaway VM toggle attaches net.intentiondense.pewter.vm=true, clears folder picker,
           // and toggling back restores folder picker cleanly!
           const vmToggle = createSlot.querySelector('[data-pt-vm-toggle]');
@@ -1057,6 +1109,17 @@ class PewterWebTests(unittest.TestCase):
           vmToggle.click();
           if (createSlot.querySelector('[data-pt-folder-picker]')) {
             console.error('VM_MODE_SHOULD_HIDE_LOCAL_FOLDER_PICKER');
+            process.exit(10);
+          }
+          // "Runs on" is a two-option choice: picking Throwaway VM again is idempotent (it never flips back).
+          createSlot.querySelector('[data-pt-vm-toggle]').click();
+          if (
+            createSlot.querySelector('[data-pt-vm-toggle]').getAttribute('aria-pressed') !== 'true' ||
+            createSlot.querySelector('[data-pt-vm-choice="local"]').getAttribute('aria-pressed') !== 'false' ||
+            !createSlot.querySelector('[data-pt-selected-vm="1"]') ||
+            createSlot.querySelector('[data-pt-folder-picker]')
+          ) {
+            console.error('VM_CHOICE_SHOULD_BE_IDEMPOTENT');
             process.exit(10);
           }
           const bareVmMsg = { msgtype: 'm.text', body: 'build throwaway vm check' };
@@ -1077,6 +1140,11 @@ class PewterWebTests(unittest.TestCase):
           }
           ccOnVmChoice.click();
           const sonnetChip = createSlot.querySelector('[data-pt-model-choice="sonnet"]');
+          const modelRow = createSlot.querySelector('[data-pt-model-picker]');
+          if (!modelRow || modelRow.className !== 'pt-form-row' || modelRow.children[0].textContent !== 'Model') {
+            console.error('MISSING_MODEL_FORM_ROW');
+            process.exit(10);
+          }
           if (!sonnetChip) {
             console.error('MISSING_CC_MODEL_PICKER_CHIPS');
             process.exit(10);
@@ -1093,8 +1161,12 @@ class PewterWebTests(unittest.TestCase):
             process.exit(10);
           }
           createSlot.querySelector('[data-pt-backend-choice="default"]').click();
-          // Toggle VM back off to verify Backend selector (cc / agy / native), Model reset, and ~/ folder picker flows
-          createSlot.querySelector('[data-pt-vm-toggle]').click();
+          // Switch back to the local sandbox to verify Backend selector (cc / agy / native), Model reset, and ~/ folder picker flows
+          createSlot.querySelector('[data-pt-vm-choice="local"]').click();
+          if (createSlot.querySelector('[data-pt-selected-vm="1"]') || !createSlot.querySelector('[data-pt-folder-picker]')) {
+            console.error('LOCAL_CHOICE_SHOULD_RESTORE_FOLDER_PICKER');
+            process.exit(10);
+          }
 
           const agyChoice = createSlot.querySelector('[data-pt-backend-choice="agy"]');
           if (!agyChoice || agyChoice.disabled) { console.error('BAD_AGY_BACKEND_CHOICE'); process.exit(10); }
@@ -1128,6 +1200,13 @@ class PewterWebTests(unittest.TestCase):
           const folderApply = createSlot.querySelector('[data-pt-folder-apply]');
           folderInput.value = '~/src/bio-pipeline/';
           folderApply.click();
+          // A custom ~/ folder shows as a path badge and locks Claude Code & Antigravity (with a reason tooltip).
+          const folderBadge = createSlot.querySelector('[data-pt-selected-folder="src/bio-pipeline"]');
+          const lockedCc = createSlot.querySelector('[data-pt-backend-choice="cc"]');
+          if (!folderBadge || folderBadge.textContent !== '~/src/bio-pipeline' || !lockedCc.disabled || !lockedCc.title || !createSlot.querySelector('[data-pt-folder-clear]')) {
+            console.error('BAD_SELECTED_FOLDER_ROW', folderBadge && folderBadge.textContent);
+            process.exit(10);
+          }
           const bareFolderMsg = { msgtype: 'm.text', body: 'run quality checks' };
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareFolderMsg);
           if (
