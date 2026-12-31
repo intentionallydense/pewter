@@ -1126,13 +1126,30 @@ class PewterWebTests(unittest.TestCase):
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', bareVmMsg);
           if (
             bareVmMsg['net.intentiondense.pewter.vm'] !== true ||
+            'net.intentiondense.pewter.vm_size' in bareVmMsg ||
             'net.intentiondense.pewter.folder' in bareVmMsg ||
             bareVmMsg.body !== '@ligand:ligand build throwaway vm check'
           ) {
             console.error('BAD_VM_MESSAGE_CONTENT_KEYS', bareVmMsg);
             process.exit(10);
           }
-          // Verify Claude Code & Antigravity backends combine cleanly with Throwaway VM + Model picker!
+          // Verify VM size picker (default cx23 pre-selected, picking cx53 attaches net.intentiondense.pewter.vm_size="cx53")!
+          const vmSizeRow = createSlot.querySelector('[data-pt-vm-size-picker]');
+          const cx23Chip = createSlot.querySelector('[data-pt-vm-size-choice="cx23"]');
+          const cx53Chip = createSlot.querySelector('[data-pt-vm-size-choice="cx53"]');
+          if (!vmSizeRow || !cx23Chip || !cx53Chip || cx23Chip.getAttribute('aria-pressed') !== 'true') {
+            console.error('MISSING_VM_SIZE_PICKER');
+            process.exit(10);
+          }
+          cx53Chip.click();
+          if (
+            createSlot.querySelector('[data-pt-vm-size-choice="cx53"]').getAttribute('aria-pressed') !== 'true' ||
+            createSlot.querySelector('[data-pt-vm-size-choice="cx23"]').getAttribute('aria-pressed') !== 'false'
+          ) {
+            console.error('BAD_VM_SIZE_SELECTION');
+            process.exit(10);
+          }
+          // Verify Claude Code & Antigravity backends combine cleanly with Throwaway VM + VM size + Model picker!
           const ccOnVmChoice = createSlot.querySelector('[data-pt-backend-choice="cc"]');
           if (!ccOnVmChoice || ccOnVmChoice.disabled) {
             console.error('CC_SHOULD_BE_ENABLED_ON_THROWAWAY_VM');
@@ -1154,6 +1171,7 @@ class PewterWebTests(unittest.TestCase):
           window.__pewterSendThreadId(ROOM_ID, 'm.room.message', ccVmMsg);
           if (
             ccVmMsg['net.intentiondense.pewter.vm'] !== true ||
+            ccVmMsg['net.intentiondense.pewter.vm_size'] !== 'cx53' ||
             ccVmMsg['net.intentiondense.pewter.model'] !== 'sonnet' ||
             ccVmMsg.body !== '@ligand:ligand cc check lean proof'
           ) {
@@ -1161,9 +1179,13 @@ class PewterWebTests(unittest.TestCase):
             process.exit(10);
           }
           createSlot.querySelector('[data-pt-backend-choice="default"]').click();
-          // Switch back to the local sandbox to verify Backend selector (cc / agy / native), Model reset, and ~/ folder picker flows
+          // Switch back to the local sandbox to verify Backend selector (cc / agy / native), Model/VM-size reset, and ~/ folder picker flows
           createSlot.querySelector('[data-pt-vm-choice="local"]').click();
-          if (createSlot.querySelector('[data-pt-selected-vm="1"]') || !createSlot.querySelector('[data-pt-folder-picker]')) {
+          if (
+            createSlot.querySelector('[data-pt-selected-vm="1"]') ||
+            createSlot.querySelector('[data-pt-vm-size-picker]') ||
+            !createSlot.querySelector('[data-pt-folder-picker]')
+          ) {
             console.error('LOCAL_CHOICE_SHOULD_RESTORE_FOLDER_PICKER');
             process.exit(10);
           }

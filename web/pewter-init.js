@@ -1764,7 +1764,14 @@
   var JOB_STATE_TYPE = 'net.intentiondense.pewter.job';
   var JOB_FOLDER_KEY = 'net.intentiondense.pewter.folder';
   var JOB_VM_KEY = 'net.intentiondense.pewter.vm';
+  var JOB_VM_SIZE_KEY = 'net.intentiondense.pewter.vm_size';
   var JOB_MODEL_KEY = 'net.intentiondense.pewter.model';
+  var FALLBACK_VM_SIZES = [
+    { id: 'cx23', cpus: 2, ram_gb: 4, disk_gb: 40, eur_hour: '0.0105', default: true },
+    { id: 'cx33', cpus: 4, ram_gb: 8, disk_gb: 80, eur_hour: '0.0175' },
+    { id: 'cx43', cpus: 8, ram_gb: 16, disk_gb: 160, eur_hour: '0.0320' },
+    { id: 'cx53', cpus: 16, ram_gb: 32, disk_gb: 320, eur_hour: '0.0600' },
+  ];
   var FALLBACK_BACKEND_MODELS = {
     'claude-code': [
       { id: 'opus', label: 'Claude Opus' },
@@ -1822,6 +1829,7 @@
     createSig: '',
     selectedFolder: '',
     selectedVm: false,
+    selectedVmSize: '',
     selectedBackend: '',
     selectedModel: '',
     folderBrowserOpen: false,
@@ -3089,6 +3097,7 @@
     roomProjectsCache.set(roomId, {
       projects: [{ name: 'ligand', folder: '~/src/ligand' }],
       backends: null,
+      vmSizes: null,
       canPickFolder: true,
       loaded: false,
     });
@@ -3106,12 +3115,51 @@
         roomProjectsCache.set(roomId, {
           projects: list,
           backends: Array.isArray(d.backends) ? d.backends : null,
+          vmSizes: Array.isArray(d.vm_sizes) ? d.vm_sizes : null,
           canPickFolder: d.can_pick_folder !== false,
           loaded: true,
         });
         renderMountedThreadSlots(true);
       })
       .catch(function () {});
+  }
+
+  function resolveVmSizeOptions(projInfo) {
+    var raw =
+      projInfo && Array.isArray(projInfo.vmSizes) && projInfo.vmSizes.length > 0
+        ? projInfo.vmSizes
+        : FALLBACK_VM_SIZES;
+    var items = [];
+    var defaultId = '';
+    for (var i = 0; i < raw.length; i += 1) {
+      var s = raw[i];
+      if (!s || typeof s.id !== 'string' || !s.id.trim()) continue;
+      var id = s.id.trim();
+      var cpus = typeof s.cpus === 'number' && s.cpus > 0 ? s.cpus : null;
+      var ram = typeof s.ram_gb === 'number' && s.ram_gb > 0 ? s.ram_gb : null;
+      var disk = typeof s.disk_gb === 'number' && s.disk_gb > 0 ? s.disk_gb : null;
+      var rate = s.eur_hour !== undefined && s.eur_hour !== null ? Number(s.eur_hour) : NaN;
+      var specBits = [];
+      if (cpus !== null) specBits.push(cpus + ' vCPU');
+      if (ram !== null) specBits.push(ram + ' GB');
+      var tipBits = [id];
+      if (cpus !== null) tipBits.push(cpus + ' vCPUs');
+      if (ram !== null) tipBits.push(ram + ' GB RAM');
+      if (disk !== null) tipBits.push(disk + ' GB SSD');
+      if (!isNaN(rate) && rate > 0) {
+        var centsPerHr = rate * 100;
+        tipBits.push((centsPerHr < 10 ? centsPerHr.toFixed(1).replace(/\.0$/, '') : Math.round(centsPerHr)) + '¢/hr');
+      }
+      if (s.default === true && !defaultId) defaultId = id;
+      items.push({
+        id: id,
+        sub: specBits.join(' · '),
+        tooltip: tipBits.join(' · '),
+        isDefault: s.default === true,
+      });
+    }
+    if (!defaultId && items[0]) defaultId = items[0].id;
+    return { items: items, defaultId: defaultId };
   }
 
   function resolveBackendModelOptions(projInfo, selectedBackend) {
@@ -3206,6 +3254,9 @@
     ) {
       if (threadUiState.selectedVm) {
         content[JOB_VM_KEY] = true;
+        if (threadUiState.selectedVmSize) {
+          content[JOB_VM_SIZE_KEY] = threadUiState.selectedVmSize;
+        }
       } else if (threadUiState.selectedFolder) {
         content[JOB_FOLDER_KEY] = threadUiState.selectedFolder;
       }
@@ -3289,6 +3340,7 @@
           capturedCreate = false;
           threadUiState.selectedFolder = '';
           threadUiState.selectedVm = false;
+          threadUiState.selectedVmSize = '';
           threadUiState.selectedBackend = '';
           threadUiState.selectedModel = '';
           threadUiState.folderBrowserOpen = false;
@@ -4502,12 +4554,14 @@
       jobsRoom ? 'jobs' : 'std',
       threadUiState.selectedFolder,
       threadUiState.selectedVm ? 'vm1' : 'vm0',
+      threadUiState.selectedVmSize,
       threadUiState.selectedBackend,
       threadUiState.selectedModel,
       threadUiState.folderBrowserOpen ? 'fb1' : 'fb0',
       threadUiState.folderBrowsePath,
       JSON.stringify(projInfo.projects),
       JSON.stringify(projInfo.backends || null),
+      JSON.stringify(projInfo.vmSizes || null),
       dirRec ? JSON.stringify(dirRec) : '',
     ].join('|');
     if (threadUiState.createSig === sig && slotEl.children.length > 0) return;
@@ -4694,12 +4748,15 @@
           if (threadUiState.selectedVm) {
             threadUiState.selectedFolder = '';
             threadUiState.folderBrowserOpen = false;
-          } else if (
-            projSandboxed &&
-            (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy')
-          ) {
-            threadUiState.selectedBackend = '';
-            threadUiState.selectedModel = '';
+          } else {
+            threadUiState.selectedVmSize = '';
+            if (
+              projSandboxed &&
+              (threadUiState.selectedBackend === 'cc' || threadUiState.selectedBackend === 'agy')
+            ) {
+              threadUiState.selectedBackend = '';
+              threadUiState.selectedModel = '';
+            }
           }
           renderMountedThreadSlots(true);
         });
@@ -4712,6 +4769,37 @@
           : 'Runs in the local worker sandbox.'
       );
       if (threadUiState.selectedVm) vmHint.setAttribute('data-pt-selected-vm', '1');
+
+      if (threadUiState.selectedVm) {
+        var vmSizeOpts = resolveVmSizeOptions(projInfo);
+        if (vmSizeOpts.items.length > 0) {
+          var szChips = addChipGroup(addFormRow('VM size', 'data-pt-vm-size-picker'));
+          var activeSz = threadUiState.selectedVmSize || vmSizeOpts.defaultId;
+          vmSizeOpts.items.forEach(function (sz) {
+            var szBtn = document.createElement('button');
+            szBtn.type = 'button';
+            szBtn.className = 'pt-starter-chip';
+            szBtn.setAttribute('data-pt-vm-size-choice', sz.id);
+            var isPressed = activeSz === sz.id;
+            szBtn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+            var szName = document.createElement('span');
+            szName.textContent = sz.id;
+            szBtn.appendChild(szName);
+            if (sz.sub) {
+              var szSub = document.createElement('span');
+              szSub.className = 'pt-chip-sub';
+              szSub.textContent = sz.sub;
+              szBtn.appendChild(szSub);
+            }
+            if (sz.tooltip) szBtn.title = sz.tooltip;
+            szBtn.addEventListener('click', function () {
+              threadUiState.selectedVmSize = sz.id === vmSizeOpts.defaultId ? '' : sz.id;
+              renderMountedThreadSlots(true);
+            });
+            szChips.appendChild(szBtn);
+          });
+        }
+      }
 
       if (projInfo.canPickFolder && !threadUiState.selectedVm) {
         var fCtl = addFormRow('Folder', 'data-pt-folder-picker');
