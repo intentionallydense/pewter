@@ -895,6 +895,102 @@ class LigandAndJobThreads(Sim):
         self.assertIn("mention", jm["reasons"])
         self.assertEqual(jm["events"][-1]["event_id"], done["event_id"])
 
+    def test_file_caption_mention_after_own_post_and_paused_hop_cap(self):
+        # Reproduce the 2027-01-01 23:12 -> 23:20 @job-ivory-gecko wrap-up sequence:
+        # 1) WEFT was woken earlier in GEN and replied via `pewter post` without advancing m.fully_read.
+        #    WEFT's own post re-arms the room latch (while preserving Sylvia's 1-wake-until-read rule when
+        #    an agent has neither read nor posted).
+        # 2) Even if the job transitioned to `paused` and hops reached 3..5, an `m.file` caption @mentioning
+        #    WEFT uses MENTION_HOP_LIMIT (6) rather than HOP_LIMIT (3) and wakes WEFT immediately.
+        self.cfg["agents"][WEFT]["default_wake"] = "humans"
+        self.cfg["agents"][WEFT]["rooms"] = {GEN: {"wake": "humans", "thread_wake": "mentions"}}
+        root = self.post(GEN, ADM, "@ligand:ligand start balatro", to=(WEFT,))
+        [j0] = self.jobs(WEFT, settle=10)
+        self.assertEqual(j0["reasons"], ["channel"])
+        # While WEFT hasn't read OR posted yet, a second ambient message stays latched:
+        self.post(GEN, ADM, "another note before weft acts", to=(WEFT,))
+        self.assertEqual(self.jobs(WEFT, settle=10), [])
+
+        # Job thread transitions to paused; worker posts (hop 1), WEFT posts via `pewter post` (hop 2, no mark_read!),
+        # which re-arms WEFT's latch for already-delivered wakes; worker posts unmentioned (hop 3), then m.file @weft (hop 3):
+        job_paused = {"type": JOB_TYPE, "state_key": root["event_id"], "content": {"state": "paused", "project": "ligand"}}
+        self.sync(WEFT, {GEN: {"state": [job_paused]}})
+        worker = f"@job-ivory-gecko{S}"
+        self.post(GEN, worker, "turn 1", mentions=[], thread=root["event_id"], to=(WEFT,))
+        self.post(GEN, WEFT, "@job-ivory-gecko post results", mentions=[worker], thread=root["event_id"], to=(WEFT,))
+        self.post(GEN, worker, "interim table", mentions=[], thread=root["event_id"], to=(WEFT,))
+        self.assertEqual(self.jobs(WEFT, settle=10), [])
+
+        # Now worker sends `m.file` attachment with caption @mentioning WEFT at hop 3:
+        self.n += 1
+        file_ev = {
+            "event_id": f"$e{self.n}",
+            "type": "m.room.message",
+            "sender": worker,
+            "origin_server_ts": int(self.now * 1000),
+            "content": {
+                "msgtype": "m.file",
+                "filename": "balatro-step2.tgz",
+                "url": "mxc://pewter.test/abc123",
+                "body": "@weft @admin Step 2 wrap-up attached",
+                "m.mentions": {"user_ids": [ADM, WEFT]},
+                "m.relates_to": {"rel_type": "m.thread", "event_id": root["event_id"]},
+            },
+        }
+        self.sync(WEFT, {GEN: {"timeline": [file_ev]}})
+        [jw] = self.jobs(WEFT, settle=10)
+        self.assertEqual(jw["reasons"], ["mention"])
+        self.assertEqual(jw["events"][-1]["event_id"], file_ev["event_id"])
+
+    def test_channel_vs_thread_wake_split_for_jobs(self):
+        # Channel posts are for house agents (wake="humans"), while threads are worker-directed
+        # (thread_wake="mentions") even in threads a house agent started or previously commented in.
+        lig = f"@ligand{S}"
+        arg = f"@argon{S}"
+        self.cfg["agents"][lig] = {"ligand": True, "default_wake": "mentions"}
+        self.cfg["agents"][arg] = {"observer": True, "default_wake": "all",
+                                   "rooms": {GEN: {"wake": "humans", "thread_wake": "mentions"}}}
+        self.e = Engine(self.cfg)
+        names = [{"type": "m.room.canonical_alias", "state_key": "", "content": {"alias": "#jobs" + S}}]
+        for a in (WEFT, lig, arg):
+            self.sync(a, {GEN: {"state": names}}, initial=True)
+        self.e.set_room_members(GEN, [ADM, WEFT, lig, arg])
+        # WEFT sets wake=humans, thread_wake=mentions via per-room account data (`pewter set`):
+        self.sync(WEFT, {GEN: {"account_data": [{"type": SETTINGS_TYPE,
+                                                 "content": {"wake": "humans", "thread_wake": "mentions", "follow": True}}]}})
+
+        # 1) WEFT launches a job thread, and comments inside it later:
+        root = self.post(GEN, WEFT, "@ligand:ligand run survey", to=(WEFT, lig, arg))
+        [j_lig] = self.due(10)
+        self.assertEqual(j_lig["agent"], lig)
+        job_run = {"type": JOB_TYPE, "state_key": root["event_id"], "content": {"state": "running", "project": "ligand"}}
+        for a in (WEFT, lig, arg):
+            self.sync(a, {GEN: {"state": [job_run]}})
+
+        # 2) Human replies inside the job thread WITHOUT @mentioning WEFT or ARGON -> wakes ONLY @ligand!
+        h_thr = self.post(GEN, ADM, "try 2 antes next!", mentions=[], thread=root["event_id"], to=(WEFT, lig, arg))
+        wakes_thr = self.due(10)
+        self.assertEqual([j["agent"] for j in wakes_thr], [lig])
+        self.mark_read(WEFT, GEN, h_thr)
+
+        # 3) Stray worker post in top-level channel without @mention -> wakes nobody (wake="humans")
+        worker = f"@job-dusky-deer{S}"
+        s_msg = self.post(GEN, worker, "status: still probing", mentions=[], to=(WEFT, lig, arg))
+        self.assertEqual(self.due(10), [])
+        self.mark_read(WEFT, GEN, s_msg)
+
+        # 4) Human top-level channel post in #jobs -> wakes BOTH WEFT and observer ARGON!
+        h_chan = self.post(GEN, ADM, "how are we on the balatro project?", mentions=[], to=(WEFT, lig, arg))
+        wakes_chan = self.due(10)
+        self.assertEqual(sorted(j["agent"] for j in wakes_chan), sorted([WEFT, arg]))
+        self.mark_read(WEFT, GEN, h_chan)
+
+        # 5) Explicit @mention inside the job thread -> wakes the mentioned house agent immediately!
+        self.post(GEN, worker, "@weft @argon ready for review", mentions=[WEFT, arg], thread=root["event_id"], to=(WEFT, lig, arg))
+        wakes_m = self.due(10)
+        self.assertIn(WEFT, [j["agent"] for j in wakes_m])
+        self.assertIn(arg, [j["agent"] for j in wakes_m])
+
 
 class StateBounds(Sim):
     def test_threads_and_roots_age_out_of_state(self):

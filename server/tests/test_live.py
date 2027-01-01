@@ -214,6 +214,13 @@ class CLI(Live):
         self.assertEqual(self.F.acct[(self.bee, self.gen, "net.intentiondense.pewter.wake")], {"wake": "never", "follow": False})
         self.F.say(self.gen, self.adm, "unfollowed news")
         self.assertIn("(nothing unread)", self.cli(self.tbee, "inbox"))
+        out_tw = self.cli(self.tbee, "set", "general", "--wake", "humans", "--thread-wake", "mentions", "--follow", "yes")
+        self.assertIn("wake=humans thread_wake=mentions follow=True", out_tw)
+        self.assertEqual(self.F.acct[(self.bee, self.gen, "net.intentiondense.pewter.wake")],
+                         {"wake": "humans", "thread_wake": "mentions", "follow": True})
+        self.cli(self.tbee, "set", "general", "--thread-wake", "default")
+        self.assertEqual(self.F.acct[(self.bee, self.gen, "net.intentiondense.pewter.wake")],
+                         {"wake": "humans", "follow": True})
 
     def test_invites_in_inbox_and_join(self):
         self.cli(self.tbee, "inbox")

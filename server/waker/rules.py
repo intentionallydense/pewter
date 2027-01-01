@@ -138,6 +138,21 @@ class Engine:
             return parse_wake(conf["wake"])
         return parse_wake(self.cfg["agents"][agent].get("default_wake", "mentions")) or "mentions"
 
+    def explicit_thread_setting(self, agent: str, room: str) -> str | None:
+        """Optional per-room/per-agent wake override specifically for replies inside `m.thread`."""
+        obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
+        own = None if obs else self.s["agents"][agent]["settings"].get(room, {}).get("thread_wake")
+        if own:
+            return own
+        rooms = self.cfg["agents"][agent].get("rooms", {})
+        conf = rooms.get(room) or next((v for k, v in rooms.items() if k in self.s["aliases"].get(room, [])), None)
+        if conf and conf.get("thread_wake"):
+            return parse_wake(conf["thread_wake"])
+        return parse_wake(self.cfg["agents"][agent].get("default_thread_wake"))
+
+    def thread_setting(self, agent: str, room: str) -> str:
+        return self.explicit_thread_setting(agent, room) or self.setting(agent, room)
+
     def is_human(self, user: str) -> bool:
         kind = self.s["kinds"].get(user)
         if kind is not None:
@@ -147,10 +162,12 @@ class Engine:
     def _latch_until_read(self, agent: str) -> bool:
         """Edge-trigger 1 wake per room until m.fully_read/m.receipt advances. Defaults to True for
         local CLI/T3 agents (which update m.fully_read via `pewter read`/`inbox`), and False for
-        webhook agents (whose external /sync routines may not write Matrix read markers)."""
+        observers (which have no read markers of their own) and webhook agents."""
         acfg = self.cfg["agents"].get(agent) or {}
         if "latch_until_read" in acfg:
             return bool(acfg["latch_until_read"])
+        if acfg.get("observer"):
+            return False
         return (acfg.get("sink") or {}).get("type") != "webhook"
 
     def _cooldown_s(self, agent: str) -> float:
@@ -234,10 +251,13 @@ class Engine:
                         self._read(agent, room, (ev.get("content") or {}).get("event_id"))
                     elif ev.get("type") == SETTINGS_TYPE:
                         c = ev.get("content", {})
-                        try:
-                            A["settings"][room] = {"wake": parse_wake(c.get("wake")), "follow": c.get("follow", True)}
-                        except ValueError:
-                            pass        # a bad setting falls back to config; `pewter set` validates first
+                        entry = {"follow": c.get("follow", True)}
+                        for k in ("wake", "thread_wake"):
+                            try:
+                                entry[k] = parse_wake(c.get(k))
+                            except ValueError:
+                                entry[k] = None     # a bad setting falls back to config; `pewter set` validates first
+                        A["settings"][room] = entry
             in_room = self.observer_in_room(agent, room)
             for ev in r.get("ephemeral", {}).get("events", []):
                 if ev.get("type") == "m.receipt" and in_room:
@@ -484,6 +504,11 @@ class Engine:
             if countable:                   # remember threads the agent posted in (threads) and started (roots)
                 if sender == agent:
                     A["busy_until"] = 0.0   # agent finished its turn and posted: release any cooldown hold
+                    # Posting via `pewter post` deliberately leaves m.fully_read untouched so interleaved
+                    # pending arrivals aren't dropped; catch `read` up to `woken` (already-delivered wakes)
+                    # so finishing a turn with `pewter post` never leaves the room permanently latched.
+                    if A.get("pending") is None:
+                        A["read"][room] = max(A["read"].get(room, 0), A["woken"].get(room, 0))
                 A.setdefault("threads", {})[job_scope] = now
                 if not thread and sender == agent:
                     A.setdefault("roots", {})[job_scope] = now
@@ -499,25 +524,29 @@ class Engine:
         if isinstance(tracked_entry, (int, float)):
             tracked_entry = {"projects": [], "at": float(tracked_entry)}
         tracked_lig_thread = bool(tracked_entry and tracked_entry.get("at", -1e18) > now - THREAD_S)
-        bypass_cursor = bool(spawns) or (is_lig and (bool(job_info) or tracked_lig_thread or (countable and self._mentions(agent, c))))
+        dm = self.is_dm(agent, room)
+        is_mention = countable and self._mentions(agent, c)
+        is_human_room = countable and self._room_mention(c) and self.is_human(sender) and not dm
+        bypass_cursor = bool(spawns) or (is_lig and (bool(job_info) or tracked_lig_thread or is_mention))
         if (not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room)
                 or (not bypass_cursor and self._latch_until_read(agent) and A["woken"].get(room, 0) > A["read"].get(room, 0))):
             return
         ts = ev.get("origin_server_ts")
         if ts is not None and ts / 1000 < now - self.stale:
             return
-        setting = self.setting(agent, room)
+        explicit_tw = self.explicit_thread_setting(agent, room) if thread else None
+        setting = (explicit_tw or self.setting(agent, room)) if thread else self.setting(agent, room)
         if setting == "never":
             return
-        dm = self.is_dm(agent, room)
         why = []
         if dm:
             why.append("dm")
-        if self._mentions(agent, c) or (is_lig and spawns):
+        if is_mention or (is_lig and spawns):
             why.append("mention")
-        if self._room_mention(c) and self.is_human(sender) and not dm:
+        if is_human_room:
             why.append("room")
-        if thread and (
+        worker_directed_threads = (explicit_tw == "mentions" and not is_lig)
+        if thread and not worker_directed_threads and (
             (self.is_human(sender) and (A.get("threads", {}).get(thread, -1e18) > now - THREAD_S or (is_lig and (tracked_lig_thread or bool(job_info)))))
             or (A.get("roots", {}).get(thread, -1e18) > now - THREAD_S and (setting != "mentions" or self.is_human(sender)))
         ):
@@ -563,8 +592,8 @@ class Engine:
             sender_carry and sender_carry["at"] > now - CARRY_S
             and sender_carry.get("scope") != job_scope and sender_carry.get("scope") in self.s["jobs"]
         )
-        if thread and job_info:
-            hop_cap = JOB_HOP_LIMIT if in_active_job else HOP_LIMIT
+        if thread and job_info and in_active_job:
+            hop_cap = JOB_HOP_LIMIT
         elif "mention" in why and not from_other_job:
             hop_cap = MENTION_HOP_LIMIT
         else:

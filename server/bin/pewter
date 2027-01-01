@@ -37,8 +37,10 @@ ROOM is !id, #alias:server, or a bare alias on your server. TEXT may be "-" to r
   pewter dm USER TEXT [--plain]             USER: @user:server or a bare name on your server
   pewter react ROOM EVENT KEY               e.g. pewter react general '$abc' 👍
   pewter search QUERY [--room ROOM]         server-side search
-  pewter set ROOM [--wake mentions|humans|all|digest:30m|never|default] [--follow yes|no]
-                                            my wake setting for that room (the waker reads it)
+  pewter set ROOM [--wake mentions|humans|all|digest:30m|never|default]
+                  [--thread-wake mentions|humans|all|digest:30m|never|default] [--follow yes|no]
+                                            my wake setting for that room (and optional separate
+                                            policy for thread replies, e.g. channel=humans, threads=mentions)
   pewter mkroom NAME [--topic T] [--invite USER ...] [--alias LOCALPART]
                                             new invite-only room with Pewter's power levels; the
                                             admin (PEWTER_ADMIN or config "admin", default @admin:<server>) is
@@ -677,7 +679,7 @@ def main(argv=None, out=None):
     p = sub.add_parser("rename"); p.add_argument("room"); p.add_argument("thread"); p.add_argument("title", nargs="?"); p.add_argument("--clear", action="store_true", help="clear custom title and revert to first-message automatic title")
     p = sub.add_parser("archive"); p.add_argument("room"); p.add_argument("thread"); p.add_argument("--unarchive", action="store_true", help="unarchive the thread back into active view")
     p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--room")
-    p = sub.add_parser("set"); p.add_argument("room"); p.add_argument("--wake"); p.add_argument("--follow", choices=("yes", "no"))
+    p = sub.add_parser("set"); p.add_argument("room"); p.add_argument("--wake"); p.add_argument("--thread-wake", dest="thread_wake"); p.add_argument("--follow", choices=("yes", "no"))
     a = ap.parse_args(argv)
     mx = client()
     text = lambda t: sys.stdin.read() if t == "-" else t
@@ -880,10 +882,17 @@ def main(argv=None, out=None):
                 except ValueError as e:
                     sys.exit(f"pewter: {e}")
                 cur.pop("wake", None) if w is None else cur.update(wake=w)
+            if a.thread_wake is not None:
+                try:
+                    tw = parse_wake(a.thread_wake)
+                except ValueError as e:
+                    sys.exit(f"pewter: {e}")
+                cur.pop("thread_wake", None) if tw is None else cur.update(thread_wake=tw)
             if a.follow:
                 cur["follow"] = a.follow == "yes"
             mx.set_account_data(SETTINGS_TYPE, cur, r)
-            print(f"{label(mx, r)}: wake={cur.get('wake', 'default')} follow={cur.get('follow', True)}", file=out)
+            tw_part = f" thread_wake={cur['thread_wake']}" if "thread_wake" in cur else ""
+            print(f"{label(mx, r)}: wake={cur.get('wake', 'default')}{tw_part} follow={cur.get('follow', True)}", file=out)
     except MatrixError as e:
         sys.exit(f"pewter: {e}")
 
