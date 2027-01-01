@@ -797,11 +797,18 @@ def main(argv=None, out=None):
                 else:
                     dest = safe_name(resp.headers.get_filename()) or MXC.match(a.mxc).group(2)
                 part, n = dest + ".part", 0
-                with open(part, "wb") as f:
-                    while chunk := resp.read(1 << 16):
-                        f.write(chunk)
-                        n += len(chunk)
-                os.replace(part, dest)
+                try:
+                    with open(part, "wb") as f:
+                        while chunk := resp.read(1 << 16):
+                            f.write(chunk)
+                            n += len(chunk)
+                    os.replace(part, dest)
+                except BaseException:       # a download cut off mid-way must not leave a .part behind
+                    try:
+                        os.unlink(part)
+                    except OSError:
+                        pass                # never created, or already renamed
+                    raise
             print(f"saved {dest} ({size_str(n)}, {resp.headers.get_content_type()})", file=out)
         elif a.cmd == "dm":
             user = user_ref(mx, a.user)

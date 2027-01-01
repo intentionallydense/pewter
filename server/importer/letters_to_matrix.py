@@ -184,8 +184,11 @@ class Importer:
             for m in sorted(set(self.users.values())):
                 try:
                     self.mx(m).read_markers(room, eid)
-                except Exception:                 # not in that room: fine
-                    pass
+                except MatrixError as e:          # not in that room (403/404): fine
+                    if e.status not in (403, 404):
+                        print(f"warning: read marker for {m} in {room}: {e}", file=sys.stderr)
+                except OSError as e:              # the import itself is done and saved: warn, don't abort
+                    print(f"warning: read marker for {m} in {room}: {e}", file=sys.stderr)
         return {"letters": len(letters), "imported": 0 if self.dry else len(todo), "skipped": len(letters) - len(todo),
                 "rooms": self.st["rooms"]}
 
