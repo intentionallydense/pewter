@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 from pathlib import Path
@@ -107,7 +108,7 @@ def is_busy(sink: dict) -> bool:
             return False
         info = json.loads(r.stdout).get("thread") or {}
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
-        return False
+        return False        # intentional fail-open: an unreadable T3 status must never hold a wake
     return bool(info.get("status") == "running" or info.get("activeRunId")
                 or (isinstance(info.get("pendingRequestCount"), int) and info["pendingRequestCount"] > 0))
 
@@ -237,5 +238,6 @@ def _deliver_webhook(sink: dict, job: dict) -> None:
         except OSError:
             pass
         raise SinkError(f"webhook HTTP {e.code}{': ' + detail if detail else ''}") from None
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
-        raise SinkError(f"webhook request failed: {e}") from None
+    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException, ValueError) as e:
+        # HTTPException: a cut-off/garbled response; ValueError: a malformed URL. Both must reach the retry path
+        raise SinkError(f"webhook request failed: {e!r}") from None

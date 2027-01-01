@@ -6,6 +6,7 @@
 appservices only). Both are in the CS API spec; check that the homeserver honours `ts`."""
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import time
@@ -95,6 +96,10 @@ class Matrix:
                     time.sleep(min(err.get("retry_after_ms", 1000) / 1000, 10))
                     continue
                 raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
+            except http.client.HTTPException as e:
+                # a response cut off mid-body or a garbled status line (homeserver restart) is not an
+                # OSError; unmapped it escaped every caller's handler and killed the waker's sync thread
+                raise OSError(f"bad HTTP response from {self.hs}: {e!r}") from None
 
     # -- identity -----------------------------------------------------------------
 

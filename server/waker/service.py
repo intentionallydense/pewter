@@ -28,6 +28,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from .matrix import Matrix, MatrixError
@@ -83,8 +84,11 @@ class Waker:
                 joined_sets: dict[str, list[str]] = {}
                 if obs:
                     with self.lock:
-                        need = [r for r in (resp.get("rooms", {}).get("join") or {})
-                                if r not in self.engine.s["room_members"]]
+                        # a limited (gappy) timeline may have skipped m.room.member events, and
+                        # lazy-loaded state won't carry them: refetch instead of trusting the cache
+                        need = [r for r, jr in (resp.get("rooms", {}).get("join") or {}).items()
+                                if r not in self.engine.s["room_members"]
+                                or ((jr or {}).get("timeline") or {}).get("limited")]
                     for r in need:
                         try:
                             joined_sets[r] = list(mx.joined_members(r).keys())
@@ -100,13 +104,21 @@ class Waker:
                 print(f"waker: sync for {agent}: {e}", file=sys.stderr, flush=True)
                 self.stopping.wait(backoff)
                 backoff = min(backoff * 2, 60)
+            except Exception as e:      # intentionally broad: an unexpected error (a malformed event,
+                # a bug in ingest) must not end this agent's only sync thread without a trace of why
+                # it stopped waking; log loudly and retry the same batch with backoff
+                print(f"waker: sync for {agent}: unexpected {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                traceback.print_exc()
+                self.stopping.wait(backoff)
+                backoff = min(backoff * 2, 60)
 
     def _deliver_one(self, job: dict, n: int) -> None:
         agent = job["agent"]
         try:
             deliver(self.cfg["agents"][agent].get("sink", {"type": "print"}), job, self.out)
-        except SinkError as e:
-            print(f"waker: sink for {agent}: {e}", file=sys.stderr, flush=True)
+        except Exception as e:      # SinkError, or anything a sink didn't map: either way the wake
+            # was already taken off the engine's queue, so dropping it without a retry loses it
+            print(f"waker: sink for {agent}: {e if isinstance(e, SinkError) else repr(e)}", file=sys.stderr, flush=True)
             if n + 1 < RETRIES:
                 with self.lock:
                     self.retry.append((self.clock() + 30 * (n + 1), n + 1, job))

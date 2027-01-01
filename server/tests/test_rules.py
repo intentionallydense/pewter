@@ -894,3 +894,97 @@ class LigandAndJobThreads(Sim):
         [jm] = self.jobs(WEFT, settle=10)
         self.assertIn("mention", jm["reasons"])
         self.assertEqual(jm["events"][-1]["event_id"], done["event_id"])
+
+
+class StateBounds(Sim):
+    def test_threads_and_roots_age_out_of_state(self):
+        from waker.rules import THREAD_S
+        self.post(GEN, BEE, "a top-level post of mine")
+        A = self.e.s["agents"][BEE]
+        self.assertEqual((len(A["threads"]), len(A["roots"])), (1, 1))
+        self.now += THREAD_S + 1
+        self.sync(BEE, {})
+        self.assertEqual((A["threads"], A["roots"]), ({}, {}))
+
+    def test_job_state_is_stamped_with_the_ingest_clock_even_before_any_timeline_event(self):
+        self.cfg["agents"][f"@ligand{S}"] = {}
+        e = Engine(self.cfg)            # a fresh process: no timeline event has set the clock yet
+        job = {"type": JOB_TYPE, "state_key": "$root", "content": {"state": "running", "project": "p"}}
+        msg = self.ev(ADM, "hello")
+        e.ingest(f"@ligand{S}", {"next_batch": "s1", "rooms": {"join": {GEN: {"state": {"events": [job]}}}}}, self.now)
+        e.ingest(f"@ligand{S}", {"next_batch": "s2", "rooms": {"join": {GEN: {"timeline": {"events": [msg]}}}}}, self.now)
+        self.assertEqual(e.s["ligand_threads"][GEN + "|$root"]["at"], self.now)
+
+
+class ServiceLoop(unittest.TestCase):
+    def waker(self, agent_cfg, client):
+        import os, tempfile
+        from waker.service import Waker
+        os.environ["PEWTER_TEST_TOKEN"] = "t"
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        w = Waker({"homeserver": "http://127.0.0.1:1", "state_file": d.name + "/s.json",
+                   "agents": {BEE: {"token_env": "PEWTER_TEST_TOKEN", **agent_cfg}}}, out=None)
+        client.w = w
+        w.clients[BEE] = client
+        return w
+
+    def test_observer_refetches_members_after_a_limited_timeline(self):
+        class Client:
+            n, asked = 0, []
+
+            def sync(self, since, timeout_ms, filter_):
+                self.n += 1
+                if self.n == 3:
+                    self.w.stop()
+                return {"next_batch": f"s{self.n}",
+                        "rooms": {"join": {GEN: {"timeline": {"events": [], "limited": self.n == 2}}}}}
+
+            def joined_members(self, room):
+                self.asked.append(room)
+                return {ADM: {}} if len(self.asked) > 1 else {ADM: {}, BEE: {}}
+
+        c = Client()
+        w = self.waker({"observer": True}, c)
+        w.sync_loop(BEE)
+        self.assertEqual(c.asked, [GEN, GEN])       # first sight, then the gappy sync; not the plain one
+        self.assertEqual(w.engine.s["room_members"][GEN], [ADM])
+
+    def test_sync_thread_survives_an_unexpected_error(self):
+        import contextlib, io
+
+        class Client:
+            n = 0
+
+            def sync(self, since, timeout_ms, filter_):
+                self.n += 1
+                if self.n == 1:
+                    raise RuntimeError("boom")
+                self.w.stop()
+                return {"next_batch": "s1"}
+
+        c = Client()
+        w = self.waker({}, c)
+        w.stopping.wait = lambda s: None
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            w.sync_loop(BEE)
+        self.assertEqual(c.n, 2)
+        self.assertIn("unexpected RuntimeError: boom", err.getvalue())
+
+    def test_unmapped_sink_error_is_retried_not_lost(self):
+        import contextlib, io
+        w = self.waker({"sink": {"type": "command", "argv": ["true"]}}, type("C", (), {})())
+        with contextlib.redirect_stderr(io.StringIO()):
+            w._deliver_one({"agent": BEE}, 0)       # no "text": KeyError inside the sink
+        self.assertEqual([(n, j["agent"]) for _, n, j in w.retry], [(1, BEE)])
+
+
+class MatrixClient(unittest.TestCase):
+    def test_cut_off_response_surfaces_as_oserror(self):
+        import http.client
+        from unittest import mock
+        from waker.matrix import Matrix
+        with mock.patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"{")):
+            with self.assertRaises(OSError):
+                Matrix("http://127.0.0.1:1", "t").sync("s1")

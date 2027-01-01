@@ -195,6 +195,7 @@ class Engine:
         """One /sync response for one agent. The first sync (no since token yet) only learns where
         things stand: history never wakes anyone."""
         A = self._agent(agent)
+        self._now = now     # state events and _prune run before/without any timeline event setting it
         initial = A["since"] is None
         obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
         if not obs:
@@ -230,7 +231,7 @@ class Engine:
             if not obs:
                 for ev in r.get("account_data", {}).get("events", []):
                     if ev.get("type") == "m.fully_read":
-                        self._read(agent, room, ev["content"].get("event_id"))
+                        self._read(agent, room, (ev.get("content") or {}).get("event_id"))
                     elif ev.get("type") == SETTINGS_TYPE:
                         c = ev.get("content", {})
                         try:
@@ -796,6 +797,12 @@ class Engine:
             at = ent.get("at", 0) if isinstance(ent, dict) else float(ent)
             if at < self._now - THREAD_S:
                 del self.s["ligand_threads"][sc]
+        for A in self.s["agents"].values():     # else every post an agent ever made stays in the state file
+            for k in ("threads", "roots"):
+                d = A.get(k)
+                if d:
+                    for sc in [sc for sc, at in d.items() if at < self._now - THREAD_S]:
+                        del d[sc]
         eh = self.s["ev_hops"]
         if len(eh) > KEEP_EVENTS:
             for eid in list(eh)[:len(eh) - KEEP_EVENTS]:
