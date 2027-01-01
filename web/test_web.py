@@ -2406,6 +2406,159 @@ class PewterWebTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("BUNDLE_PATCH_RACE_TEST_OK", r.stdout)
 
+    def test_thread_refresh_dedupe_and_node20_navigator_guard(self):
+        script_path = Path(__file__).with_name("pewter-init.js")
+        runner = f"""
+        const fs = require('node:fs');
+        // Node 20 omits global navigator; Node 21+ defines a read-only getter — delete/shadow it to verify guard.
+        try {{ Object.defineProperty(globalThis, 'navigator', {{ value: undefined, configurable: true }}); }} catch (_e) {{}}
+        global.window = global;
+        window.location = {{
+          origin: 'https://pewter.intentiondense.net',
+          host: 'pewter.intentiondense.net',
+          pathname: '/home/%23jobs%3Apewter.intentiondense.net/',
+        }};
+        const store = new Map([
+          ['cinny_access_token', 'tok_dedupe'],
+          ['cinny_user_id', '@mica:pewter.intentiondense.net'],
+          ['cinny_hs_base_url', 'https://pewter.intentiondense.net'],
+        ]);
+        window.localStorage = {{
+          get length() {{ return store.size; }},
+          key: (i) => Array.from(store.keys())[i],
+          getItem: (k) => (store.has(k) ? store.get(k) : null),
+          setItem: (k, v) => store.set(k, String(v)),
+          removeItem: (k) => store.delete(k),
+        }};
+        window.addEventListener = () => {{}};
+        window.getComputedStyle = () => ({{ display: 'flex', flexDirection: 'column' }});
+        window.MutationObserver = class {{ observe() {{}} }};
+        const mkEl = (tag) => ({{
+          nodeType: 1, tagName: tag.toUpperCase(), style: {{}}, attributes: {{}}, children: [],
+          classList: {{ add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+          setAttribute(k, v) {{ this.attributes[k] = String(v); }},
+          getAttribute(k) {{ return this.attributes[k] || null; }},
+          appendChild(c) {{ this.children.push(c); return c; }},
+          removeChild() {{}},
+          querySelector() {{ return null; }},
+          querySelectorAll() {{ return []; }},
+          addEventListener() {{}},
+        }});
+        global.document = {{
+          title: 'Cinny',
+          readyState: 'complete',
+          head: mkEl('head'),
+          body: mkEl('body'),
+          documentElement: mkEl('html'),
+          createElement: mkEl,
+          createTextNode: (t) => ({{ nodeType: 3, nodeValue: String(t) }}),
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: () => {{}},
+        }};
+
+        let threadsCalls = 0;
+        let syncSeq = 0;
+        const pendingThreads = [];
+        window.fetch = async (url) => {{
+          if (url.includes('/_pewter/dictate/events')) return new Promise(() => {{}});
+          if (url.includes('/_matrix/client/v3/sync')) {{
+            syncSeq += 1;
+            const n = syncSeq;
+            const payload = {{
+              rooms: {{
+                join: {{
+                  '!jobs:p': {{
+                    timeline: {{
+                      events: [{{
+                        event_id: '$rep' + n,
+                        type: 'm.room.message',
+                        sender: '@weft:pewter.intentiondense.net',
+                        origin_server_ts: 5000 + n,
+                        content: {{
+                          msgtype: 'm.text',
+                          body: 'reply ' + n,
+                          'm.relates_to': {{ rel_type: 'm.thread', event_id: '$root1' }},
+                        }},
+                      }}],
+                    }},
+                  }},
+                }},
+              }},
+            }};
+            return {{
+              ok: true,
+              status: 200,
+              json: async () => payload,
+              clone: () => ({{ json: async () => payload }}),
+            }};
+          }}
+          if (url.includes('/directory/room/')) {{
+            return {{ ok: true, status: 200, json: async () => ({{ room_id: '!jobs:p' }}) }};
+          }}
+          if (url.includes('/threads')) {{
+            threadsCalls += 1;
+            const callNo = threadsCalls;
+            return new Promise((resolve) => {{
+              pendingThreads.push(() => resolve({{
+                ok: true, status: 200,
+                json: async () => ({{
+                  chunk: [{{
+                    event_id: '$root1',
+                    sender: '@mica:pewter.intentiondense.net',
+                    origin_server_ts: 1000 * callNo,
+                    type: 'm.room.message',
+                    content: {{ msgtype: 'm.text', body: 'rev-' + callNo }},
+                  }}],
+                }}),
+              }}));
+            }});
+          }}
+          return {{ ok: true, status: 200, json: async () => ({{ pinned: [] }}) }};
+        }};
+
+        eval(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'));
+
+        (async () => {{
+          await new Promise((r) => setTimeout(r, 25));
+          while (pendingThreads.length) pendingThreads.shift()();
+          await new Promise((r) => setTimeout(r, 25));
+          const beforeCalls = threadsCalls;
+
+          // Fire 4 rapid /sync responses while the 1st /threads fetch stays mid-flight:
+          await Promise.all([
+            window.fetch('https://pewter.intentiondense.net/_matrix/client/v3/sync'),
+            window.fetch('https://pewter.intentiondense.net/_matrix/client/v3/sync'),
+            window.fetch('https://pewter.intentiondense.net/_matrix/client/v3/sync'),
+            window.fetch('https://pewter.intentiondense.net/_matrix/client/v3/sync'),
+          ]);
+          await new Promise((r) => setTimeout(r, 25));
+          if (threadsCalls - beforeCalls !== 1) {{
+            console.error('EXPECTED_1_INFLIGHT_FETCH', threadsCalls - beforeCalls);
+            process.exit(2);
+          }}
+          // Resolve the 1st /threads fetch; exactly 1 trailing refresh must fire for the 3 queued sync ticks!
+          pendingThreads.shift()();
+          await new Promise((r) => setTimeout(r, 25));
+          if (threadsCalls - beforeCalls !== 2) {{
+            console.error('EXPECTED_EXACTLY_1_FOLLOWUP_FETCH', threadsCalls - beforeCalls);
+            process.exit(3);
+          }}
+          pendingThreads.shift()();
+          await new Promise((r) => setTimeout(r, 25));
+          if (threadsCalls - beforeCalls !== 2) {{
+            console.error('UNEXPECTED_EXTRA_FETCH', threadsCalls - beforeCalls);
+            process.exit(4);
+          }}
+          console.log('DEDUPE_AND_NAVIGATOR_GUARD_OK');
+        }})().catch((e) => {{ console.error(e); process.exit(1); }});
+        """
+        r = subprocess.run(["node", "-e", runner], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DEDUPE_AND_NAVIGATOR_GUARD_OK", r.stdout)
+
+
 
 if __name__ == "__main__":
     unittest.main()

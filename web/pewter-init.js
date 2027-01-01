@@ -68,7 +68,7 @@
     }
   }
 
-  if ('serviceWorker' in navigator && navigator.serviceWorker) {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
     navigator.serviceWorker.addEventListener('controllerchange', function () {
       syncSwSession();
     });
@@ -1820,6 +1820,7 @@
   var eventByIdCache = new Map(); // roomId + '|' + eventId -> raw event JSON
   var roomThreadsCache = new Map(); // roomId -> { items, pinnedSet, pinnedIds, replyToRoot, fetchedAt }
   var roomThreadsInflight = new Map();
+  var roomThreadsRefreshing = new Map(); // roomId -> true when another forced refresh was asked for mid-flight
   var roomJobsCache = new Map(); // roomId -> Map<rootId, jobContent>
   var roomJobsOptimistic = new Map(); // roomId + '|' + rootId -> { patch, expiresAt }
   var roomJobsInflight = new Set();
@@ -3250,13 +3251,30 @@
     if (!roomId) return;
     var existing = roomThreadsCache.get(roomId);
     if (existing) existing.fetchedAt = 0;
+    if (!refreshNow) {
+      roomThreadsInflight.delete(roomId);
+      return;
+    }
+    // One forced refresh per room at a time: a busy thread dirties its room on every sync tick, and overlapping
+    // refetches could finish out of order (an older answer overwriting a newer one). Run one more when this ends.
+    if (roomThreadsRefreshing.has(roomId)) {
+      roomThreadsRefreshing.set(roomId, true);
+      return;
+    }
     roomThreadsInflight.delete(roomId);
-    if (refreshNow) {
-      fetchRoomThreads(roomId, true).then(function () {
+    roomThreadsRefreshing.set(roomId, false);
+    fetchRoomThreads(roomId, true).then(
+      function () {
+        var again = roomThreadsRefreshing.get(roomId);
+        roomThreadsRefreshing.delete(roomId);
         renderMountedThreadSlots(true);
         scheduleThreadsUiSync();
-      });
-    }
+        if (again) invalidateRoomThreads(roomId, true);
+      },
+      function () {
+        roomThreadsRefreshing.delete(roomId);
+      }
+    );
   }
 
   function ingestSyncForThreads(data) {
