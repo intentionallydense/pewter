@@ -1769,7 +1769,17 @@ class PewterWebTests(unittest.TestCase):
                   process.exit(6);
                 }
 
-                // Crew member pills in topbar slot: `@honest-toad` + `@neon`
+                // Crew member rows render in the right-hand Members sidebar slot (`[data-pewter-members-slot]`)
+                // AND inside the collapsed single-line `.pt-job-crew-popover` dropdown (`@honest-toad` + `@neon`)
+                // without bloating `.pt-job-bar` into a 2-row header!
+                const membersSlot = mkEl('div');
+                membersSlot.setAttribute('data-pewter-members-slot', ROOM_ID);
+                const origQS = global.document.querySelector;
+                global.document.querySelector = (sel) =>
+                  sel === '[data-pewter-members-slot]' ? membersSlot : origQS(sel);
+                window.__pewterOpenThread(ROOM_ID, '$cliUnpinned0Reply');
+                global.document.querySelector = origQS;
+
                 const findCrewPills = (root) => {
                   const acc = [];
                   const walk = (n) => {
@@ -1780,13 +1790,22 @@ class PewterWebTests(unittest.TestCase):
                   walk(root);
                   return acc;
                 };
-                const crewPills = findCrewPills(topbarSlot);
+                const memberCrewPills = findCrewPills(membersSlot);
+                const popoverCrewPills = findCrewPills(topbarSlot);
                 if (
-                  crewPills.length !== 2 ||
-                  crewPills[0].getAttribute('data-mxid') !== '@job-honest-toad:pewter.intentiondense.net' ||
-                  crewPills[1].getAttribute('data-mxid') !== '@job-honest-toad-neon:pewter.intentiondense.net'
+                  !membersSlot.textContent.includes('Thread Crew') ||
+                  memberCrewPills.length !== 2 ||
+                  memberCrewPills[0].getAttribute('data-mxid') !== '@job-honest-toad:pewter.intentiondense.net' ||
+                  memberCrewPills[1].getAttribute('data-mxid') !== '@job-honest-toad-neon:pewter.intentiondense.net' ||
+                  popoverCrewPills.length !== 2 ||
+                  popoverCrewPills[0].getAttribute('data-mxid') !== '@job-honest-toad:pewter.intentiondense.net' ||
+                  popoverCrewPills[1].getAttribute('data-mxid') !== '@job-honest-toad-neon:pewter.intentiondense.net'
                 ) {
-                  console.error('BAD_CREW_MEMBER_PILLS', crewPills.map(p => ({ m: p.getAttribute('data-pt-job-member'), x: p.getAttribute('data-mxid') })));
+                  console.error('BAD_CREW_MEMBER_PILLS', {
+                    membersText: membersSlot.textContent,
+                    memberCrew: memberCrewPills.map(p => ({ m: p.getAttribute('data-pt-job-member'), x: p.getAttribute('data-mxid') })),
+                    popoverCrew: popoverCrewPills.map(p => ({ m: p.getAttribute('data-pt-job-member'), x: p.getAttribute('data-mxid') })),
+                  });
                   process.exit(7);
                 }
 
@@ -2176,7 +2195,7 @@ class PewterWebTests(unittest.TestCase):
             'Ht={Forward:"f",Backward:"b"},$p="$thread",o={jsx:(c,p,k)=>({c,p,k}),jsxs:(c,p,k)=>({c,p,k})};'
             'const effects=[],p={useState:init=>{const box={v:typeof init==="function"?init():init};'
             'return[box,fn=>{box.v=typeof fn==="function"?fn(box.v):fn}]},'
-            'useCallback:fn=>fn,useEffect:fn=>{effects.push(fn)},useRef:v=>({current:v})};'
+            'useMemo:fn=>fn(),useCallback:fn=>fn,useEffect:fn=>{effects.push(fn)},useRef:v=>({current:v})};'
             'const Qq=t=>{var e,n;return((e=t.getRelation())==null?void 0:e.rel_type)===Cn.Annotation||'
             '((n=t.getRelation())==null?void 0:n.rel_type)===Cn.Replace};'
             'const BU=()=>({pendingEventOrdering:gg.Chronological,threadSupport:!1});'
@@ -2218,12 +2237,21 @@ class PewterWebTests(unittest.TestCase):
             'const inp={editableName:"RoomInput",editor:t,placeholder:"Send a message..."};'
             'return{Ue,rerender:()=>{N=getN()},rest:[hfe,me,xe,m1,m2,hdr,inp,Ca,uE,yMe,HA,BU]};'
             '}'
-            'const et=()=>[!1],useRoom=()=>({roomId:"!r:p"}),bindKey=()=>{},Box="Box",Tl="Tl",Typ="Typ",Inp="Inp",Hdr="Hdr";'
-            'function Yee({eventId:t}){const e=p.useRef(null),n=p.useRef(null),[r]=et(Ze,"hideActivity"),i=useRoom(),{roomId:a}=i,s={},F=!0;'
+            'const $e={Paragraph:"paragraph"},X={start:()=>({path:[0,0],offset:0}),end:()=>({path:[0,0],offset:0})},'
+            'qe={select:(ed,pt)=>{ed.selection={anchor:pt,focus:pt}},delete:()=>{}},'
+            'ku=ed=>{if(!ed.selection||ed.selection.anchor.path[1]>0)throw new Error("Cannot find a descendant at path [0,2]")},'
+            'ME=()=>{},wA=t=>{qe.delete(t,{at:{anchor:X.start(t,[]),focus:X.end(t,[])}}),ku(t,$e.Paragraph),ME(t)};'
+            'let edSeq=0;const Vje=()=>({id:++edSeq,selection:null}),AIe=x=>x,hIe=x=>x,nTe=x=>x,tTe=x=>x,'
+            '$Q=()=>{const[t]=p.useState(()=>tTe(nTe(hIe(AIe(Vje())))));return t};'
+            'const Ei=k=>[k,()=>{}],pMe=k=>`draft:${k}`,Mee=k=>`reply:${k}`;'
+            'function rPe(n){const[_,f]=Ei(pMe(n)),[E,k]=Ei(Mee(n));return[_,f,E,k]}'
+            'const et=()=>[!1],useRoom=()=>({roomId:"!r:p"}),bindKey=()=>{},Box="Box",Tl="Tl",Typ="Typ",Inp="Inp",Hdr="Hdr",Txt="Txt",Btn="Btn",Ico="Ico",V={Cross:"x"};'
+            'function RoomMembers(r,t){return o.jsxs(Box,{children:[o.jsx(Hdr,{outlined:!1,children:o.jsxs(Box,{grow:"Yes",gap:"200",children:[o.jsx(Box,{grow:"Yes",alignItems:"Center",gap:"200",children:o.jsxs(Txt,{size:"H3",truncate:!0,children:[r.getJoinedMemberCount()," Members"]})}),o.jsx(Box,{shrink:"No",children:o.jsx(Btn,{onClick:t,variant:"Surface",children:o.jsx(Ico,{src:V.Cross})})})]})}),o.jsx(Box,{grow:"Yes",children:"list"})]})}'
+            'function Yee({eventId:t}){const e=p.useRef(null),n=p.useRef(null),[r]=et(Ze,"hideActivity"),i=useRoom(),{roomId:a}=i,s=$Q(),F=!0;'
             'return bindKey(window,p.useCallback(()=>{const focusEditorTarget=e.current;return focusEditorTarget},[s])),o.jsxs(Box,{ref:n,children:[o.jsxs(Box,{grow:"Yes",direction:"Column",children:[o.jsx(Tl,{room:i,eventId:t,roomInputRef:e,editor:s},a),o.jsx(Typ,{room:i})]}),F&&o.jsx(Inp,{room:i,editor:s,roomId:a,fileDropContainerRef:n,ref:e})]})}'
             'const Ze={};function XA({eventId:t,room:e}){const a=null,i=[],c={},Ctx="Ctx";const h=(a==null?void 0:a.roomId)===e.roomId||e.isCallRoom()||i.length>0;'
             'return o.jsx(Ctx,{value:c,children:o.jsxs(Box,{grow:"Yes",children:[o.jsx("aside",{roomId:e.roomId,label:"room-nav-placeholder"}),!h&&o.jsxs(Box,{grow:"Yes",direction:"Column",children:[o.jsx(Hdr,{}),o.jsx(Box,{grow:"Yes",children:o.jsx(Yee,{eventId:t})})]})]})})}'
-            'export{MatrixClient,X3e,Qq,mountKMe,effects,ot,XA};'
+            'export{MatrixClient,X3e,Qq,mountKMe,effects,ot,XA,Yee,wA,rPe,RoomMembers};'
         )
         patched = bpw.patch_cinny_main_bundle(mini_cinny)
         self.assertIsNotNone(patched)
@@ -2342,6 +2370,35 @@ class PewterWebTests(unittest.TestCase):
             ) {{
               console.error('BURST_CREATE_SPLIT_BUG', JSON.stringify(sentComplete));
               process.exit(6);
+            }}
+
+            // Verify Slate wA(editor) resets dangling [0, 2] @mention selection instead of throwing
+            // "Cannot find a descendant at path [0,2]" when switching between channel & thread!
+            const staleEditor = {{
+              children: [{{ type: 'paragraph', children: [{{ text: '' }}] }}],
+              selection: {{ anchor: {{ path: [0, 2], offset: 1 }}, focus: {{ path: [0, 2], offset: 1 }} }},
+            }};
+            mod.wA(staleEditor);
+            if (!staleEditor.selection || staleEditor.selection.anchor.path[1] !== 0) {{
+              console.error('SLATE_WA_STALE_SELECTION_NOT_RESET', staleEditor.selection);
+              process.exit(7);
+            }}
+
+            // Verify rPe isolates per-thread message drafts while keeping reply drafts room-scoped!
+            window.__pewterDraftKey = (rid) => rid + '::$rootJob1';
+            const [draftAtomKey, , replyAtomKey] = mod.rPe('!jobs:p');
+            if (draftAtomKey !== 'draft:!jobs:p::$rootJob1' || replyAtomKey !== 'reply:!jobs:p') {{
+              console.error('BAD_PER_THREAD_DRAFT_KEY', draftAtomKey, replyAtomKey);
+              process.exit(8);
+            }}
+
+            // Verify RoomMembers mounts [data-pewter-members-slot] right beneath the "N Members" header!
+            const memTree = mod.RoomMembers({{ roomId: '!jobs:p', getJoinedMemberCount: () => 8 }}, () => {{}});
+            const memKids = (memTree && memTree.p && memTree.p.children) || [];
+            const memSlot = memKids.find((x) => x && x.p && x.p['data-pewter-members-slot'] === '!jobs:p');
+            if (!memSlot) {{
+              console.error('MISSING_MEMBERS_CREW_SLOT', JSON.stringify(memTree));
+              process.exit(9);
             }}
             console.log('BUNDLE_PATCH_RACE_TEST_OK', mounted.Ue.v.range);
             """

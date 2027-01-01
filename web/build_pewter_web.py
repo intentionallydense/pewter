@@ -372,7 +372,26 @@ def patch_cinny_main_bundle(js_text: str) -> str | None:
         patched,
     )
 
-    # 9. Dynamic RoomInput placeholder + React-owned topbar/create/list slots in `XA` and `Yee`.
+    # 9. Slate clearEditor selection guard (`wA`), per-view Slate editor (`$Q`), per-thread draft
+    #    isolation (`rPe`), RoomInput placeholder, RoomMembers crew slot, and React-owned slots in `XA`/`Yee`.
+    patched = sub1(
+        "Cinny Slate clearEditor selection guard (wA)",
+        r"([A-Za-z0-9_$]+)=([A-Za-z0-9_$]+)=>\{([A-Za-z0-9_$]+)\.delete\(\2,\{at:\{anchor:([A-Za-z0-9_$]+)\.start\(\2,\[\]\),focus:\4\.end\(\2,\[\]\)\}\}\),([A-Za-z0-9_$]+)\(\2,([A-Za-z0-9_$]+)\.Paragraph\),([A-Za-z0-9_$]+)\(\2\)\}",
+        r"\1=\2=>{\2.selection=null,\3.select(\2,\4.start(\2,[])),\3.delete(\2,{at:{anchor:\4.start(\2,[]),focus:\4.end(\2,[])}}),\2.selection=null,\3.select(\2,\4.start(\2,[])),\5(\2,\6.Paragraph),\7(\2)}",
+        patched,
+    )
+    patched = sub1(
+        "Cinny Slate editor hook ($Q)",
+        r"([A-Za-z0-9_$]+)=\(\)=>\{const\[([A-Za-z0-9_$]+)\]=p\.useState\(\(\)=>([A-Za-z0-9_$]+\([A-Za-z0-9_$]+\([A-Za-z0-9_$]+\([A-Za-z0-9_$]+\([A-Za-z0-9_$]+\(\)\)\)\)\))\);return \2\}",
+        r"\1=__k=>p.useMemo(()=>\3,[__k])",
+        patched,
+    )
+    patched = sub1(
+        "Cinny RoomInput per-thread draft key (rPe)",
+        r"(\[_,f\]=[A-Za-z0-9_$]+\([A-Za-z0-9_$]+\()n(\)\),\s*\[E,k\]=)",
+        r"\1(window.__pewterDraftKey&&window.__pewterDraftKey(n))||n\2",
+        patched,
+    )
     patched = sub1(
         "Cinny RoomInput placeholder",
         r'editableName:"RoomInput",editor:t,placeholder:"Send a message\.\.\."',
@@ -382,30 +401,39 @@ def patch_cinny_main_bundle(js_text: str) -> str | None:
     patched = sub1(
         "Cinny RoomView timeline+input container (Yee)",
         r"function ([A-Za-z0-9_$]+)\(\{eventId:t\}\)\{"
-        r"(const e=p\.useRef\(null\),n=p\.useRef\(null\),\[r\]=et\([A-Za-z0-9_$]+,\"hideActivity\"\),i=[A-Za-z0-9_$]+\(\),\{roomId:a\}=i,[^;]+;)"
+        r"(const e=p\.useRef\(null\),n=p\.useRef\(null\),\[r\]=et\([A-Za-z0-9_$]+,\"hideActivity\"\),i=[A-Za-z0-9_$]+\(\),\{roomId:a\}=i),"
+        r"s=([A-Za-z0-9_$]+)\(\),([^;]+;)"
         r"return ([A-Za-z0-9_$]+\(window,p\.useCallback\([\s\S]{40,260}?,\s*\[s\]\)\)),"
         r"o\.jsxs\(([A-Za-z0-9_$]+),\{ref:n,children:\["
         r"o\.jsxs\(([A-Za-z0-9_$]+),\{grow:\"Yes\",direction:\"Column\",children:\["
         r"o\.jsx\(([A-Za-z0-9_$]+),\{room:i,eventId:t,roomInputRef:e,editor:s\},a\),"
         r"o\.jsx\(([A-Za-z0-9_$]+),\{room:i\}\)\]\}\),",
         r"function \1({eventId:t}){"
-        r"\2"
+        r"\2;"
         r'const[,__ptB]=p.useState(0);p.useEffect(()=>{const __f=()=>__ptB(x=>x+1);return window.addEventListener("pewter-thread-change",__f),()=>window.removeEventListener("pewter-thread-change",__f)},[]);'
         r'const __pm=(window.__pewterViewMode&&window.__pewterViewMode(a))||"",__pr=(window.__pewterActiveRootId&&window.__pewterActiveRootId(a))||"",__pk=__pr?a+"::"+__pr:__pm?a+"::"+__pm:a;'
-        r"\3;"
-        r'if(__pm==="list")return o.jsx(\4,{ref:n,children:o.jsx("div",{"data-pewter-list-slot":a,style:{flexGrow:1,minHeight:0,overflow:"auto",display:"flex",flexDirection:"column"}})});'
+        r"const s=\3(__pk),\4"
+        r"\5;"
+        r'if(__pm==="list")return o.jsx(\6,{ref:n,children:o.jsx("div",{"data-pewter-list-slot":a,style:{flexGrow:1,minHeight:0,overflow:"auto",display:"flex",flexDirection:"column"}})});'
         r"return "
-        r"o.jsxs(\4,{ref:n,children:["
-        r'o.jsxs(\5,{grow:"Yes",direction:"Column",children:['
-        r'__pm==="create"?o.jsx("div",{"data-pewter-create-slot":a,style:{flexGrow:1,minHeight:0,overflow:"auto",display:"flex",flexDirection:"column"}}):o.jsx(\6,{room:i,eventId:__pr?void 0:t,roomInputRef:e,editor:s},__pk),'
-        r"o.jsx(\7,{room:i})]}),",
+        r"o.jsxs(\6,{ref:n,children:["
+        r'o.jsxs(\7,{grow:"Yes",direction:"Column",children:['
+        r'__pm==="create"?o.jsx("div",{"data-pewter-create-slot":a,style:{flexGrow:1,minHeight:0,overflow:"auto",display:"flex",flexDirection:"column"}}):o.jsx(\8,{room:i,eventId:__pr?void 0:t,roomInputRef:e,editor:s},__pk),'
+        r"o.jsx(\9,{room:i})]}),",
         patched,
     )
-    # Key `rPe` (`RoomInput`) on `__pk` inside `Yee` so switching threads resets reply/edit draft cleanly.
+    # Key `rPe` (`RoomInput`) on `__pk` inside `Yee` (paired with per-`__pk` Slate editor `s` above).
     patched = sub1(
         "Cinny RoomInput mount in Yee",
         r"F&&o\.jsx\(([A-Za-z0-9_$]+),\{room:i,editor:s,roomId:a,fileDropContainerRef:n,ref:e\}\)",
         r"F&&o.jsx(\1,{room:i,editor:s,roomId:a,fileDropContainerRef:n,ref:e},__pk)",
+        patched,
+    )
+    patched = sub1(
+        "Cinny RoomMembers right-drawer crew slot",
+        r'(children:\[([A-Za-z0-9_$]+)\.getJoinedMemberCount\(\)," Members"\]\}\)\}\)),'
+        r'(o\.jsx\([A-Za-z0-9_$]+,\{shrink:"No",children:o\.jsx\([A-Za-z0-9_$]+,\{onClick:[A-Za-z0-9_$]+,variant:"Surface",children:o\.jsx\([A-Za-z0-9_$]+,\{src:[A-Za-z0-9_$]+\.Cross\}\)\}\)\}\)\]\}\)\}\)),',
+        r'\1,\3,o.jsx("div",{"data-pewter-members-slot":\2.roomId,style:{flexShrink:0}}),',
         patched,
     )
     patched = sub1(

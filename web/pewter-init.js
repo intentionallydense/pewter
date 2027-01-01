@@ -2036,10 +2036,10 @@
 
       /* --- `#jobs` live status & budget bar beneath thread header ----------- */
       '.pt-topbar-wrap{container-type:inline-size;}',
-      '.pt-job-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.375rem .5rem;box-sizing:border-box;' +
-        'min-height:2.625rem;padding:.5rem .75rem .5rem 1rem;background:var(--pt-surface);color:var(--pt-on-surface);' +
-        'border-bottom:1px solid var(--pt-surface-line);font-size:.8125rem;line-height:1.25rem;}',
-      '.pt-job-pill{display:inline-flex;align-items:center;gap:.4375rem;height:1.625rem;padding:0 .6875rem 0 .5625rem;' +
+      '.pt-job-bar{display:flex;flex-wrap:nowrap;align-items:center;gap:.375rem;box-sizing:border-box;' +
+        'min-height:2.25rem;padding:.25rem .75rem .25rem 1rem;background:var(--pt-surface);color:var(--pt-on-surface);' +
+        'border-bottom:1px solid var(--pt-surface-line);font-size:.8125rem;line-height:1.125rem;}',
+      '.pt-job-pill{flex:none;display:inline-flex;align-items:center;gap:.375rem;height:1.5rem;padding:0 .625rem 0 .5rem;' +
         'border-radius:9999px;font-size:.75rem;font-weight:600;white-space:nowrap;background:var(--pt-sv);' +
         'color:var(--pt-on-sv);}',
       '.pt-job-pill[data-state="waiting"]{color:var(--pt-warning);background:var(--pt-tint-warning);}',
@@ -2047,7 +2047,7 @@
       '.pt-job-pill[data-state="stopped"],.pt-job-pill[data-state="failed"]{color:var(--pt-critical);' +
         'background:var(--pt-tint-critical);}',
       '.pt-job-pill[data-state="done"] .pewter-job-dot{opacity:.55;}',
-      '.pt-job-vm{display:inline-flex;align-items:center;gap:.4375rem;height:1.625rem;padding:0 .5625rem;' +
+      '.pt-job-vm{flex:none;display:inline-flex;align-items:center;gap:.375rem;height:1.5rem;padding:0 .5rem;' +
         'border-radius:.375rem;font-size:.75rem;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;' +
         'color:var(--pt-on-surface);box-shadow:inset 0 0 0 1px var(--pt-surface-line);}',
       /* Square status light = the machine (round dots are jobs). */
@@ -2068,18 +2068,40 @@
         '{color:color-mix(in srgb,var(--pt-on-surface) 68%,transparent);}',
       '.pt-job-vm[data-vm-state="deleted"]::before,.pt-job-vm[data-vm-state="reaped"]::before,' +
         '.pt-job-vm[data-vm-state="stopped"]::before{background:transparent;box-shadow:inset 0 0 0 .09375rem currentColor;}',
-      '.pt-job-metrics{flex:1 1 0;min-width:0;padding-left:.125rem;font-size:.75rem;font-variant-numeric:tabular-nums;' +
+      '.pt-job-metrics{flex:0 1 auto;min-width:0;padding-left:.125rem;font-size:.75rem;font-variant-numeric:tabular-nums;' +
         'color:color-mix(in srgb,var(--pt-on-surface) 72%,transparent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-      '.pt-job-crew{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.25rem;min-width:0;}',
-      '.pt-job-member-pill{display:inline-flex;align-items:center;gap:.3125rem;height:1.4375rem;padding:0 .5rem 0 .4375rem;' +
-        'border:none;border-radius:9999px;background:var(--pt-sv);color:var(--pt-on-sv);font-family:var(--pt-mono);' +
-        'font-size:.6875rem;line-height:1.25rem;font-weight:500;white-space:nowrap;cursor:pointer;' +
-        'box-shadow:inset 0 0 0 1px var(--pt-sv-line);transition:background-color .12s ease,color .12s ease;}',
-      '.pt-job-member-pill:hover,.pt-job-member-pill:focus-visible{background:var(--pt-sv-hover);color:var(--pt-primary);outline:none;}',
+      '.pt-job-crew-menu{position:relative;flex:none;display:inline-flex;align-items:center;}',
+      '.pt-job-crew-btn{display:inline-flex;align-items:center;gap:.3125rem;height:1.5rem;padding:0 .5rem;' +
+        'border:none;border-radius:.375rem;background:transparent;color:color-mix(in srgb,var(--pt-on-surface) 80%,transparent);' +
+        'font:inherit;font-size:.75rem;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;' +
+        'box-shadow:inset 0 0 0 1px var(--pt-surface-line);transition:background-color .12s ease,color .12s ease;}',
+      '.pt-job-crew-btn:hover,.pt-job-crew-btn:focus-visible,.pt-job-crew-btn[aria-expanded="true"]' +
+        '{background:var(--pt-surface-hover);color:var(--pt-on-surface);outline:none;}',
+      '.pt-job-crew-btn .pt-ico{width:.75rem;height:.75rem;opacity:.7;transition:transform .12s ease;}',
+      '.pt-job-crew-btn[aria-expanded="true"] .pt-ico{transform:rotate(180deg);}',
+      '.pt-job-crew-popover{position:absolute;top:calc(100% + .3125rem);left:0;z-index:40;min-width:14.5rem;max-width:19rem;' +
+        'display:flex;flex-direction:column;gap:.1875rem;padding:.375rem;border-radius:.5rem;background:var(--pt-surface);' +
+        'color:var(--pt-on-surface);box-shadow:0 .375rem 1.125rem rgba(0,0,0,.24),inset 0 0 0 1px var(--pt-surface-line);}',
+      '.pt-job-crew-popover[hidden]{display:none !important;}',
+      /* Right-hand RoomMembers sidebar `Thread Crew` section */
+      '.pt-members-crew{display:flex;flex-direction:column;gap:.25rem;padding:.5rem .75rem .625rem;' +
+        'border-bottom:1px solid var(--pt-surface-line);background:var(--pt-surface);color:var(--pt-on-surface);}',
+      '.pt-members-crew-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;' +
+        'padding:0 .25rem .125rem;font-size:.6875rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;' +
+        'color:color-mix(in srgb,var(--pt-on-surface) 64%,transparent);}',
+      '.pt-members-crew-sub{font-weight:500;letter-spacing:0;text-transform:none;font-variant-numeric:tabular-nums;}',
+      '.pt-members-crew-list{display:flex;flex-direction:column;gap:.125rem;}',
+      '.pt-job-member-pill{display:flex;align-items:center;gap:.4375rem;width:100%;min-height:1.875rem;padding:.1875rem .4375rem;' +
+        'border:none;border-radius:.375rem;background:transparent;color:var(--pt-on-surface);text-align:left;' +
+        'font:inherit;font-size:.75rem;line-height:1.125rem;cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
+      '.pt-job-member-pill:hover,.pt-job-member-pill:focus-visible{background:var(--pt-surface-hover);color:var(--pt-primary);outline:none;}',
       '.pt-job-member-pill:disabled{opacity:.5;cursor:default;}',
-      '.pt-job-controls{flex:none;display:inline-flex;align-items:center;gap:.375rem;margin-left:auto;}',
-      '.pt-job-btn{display:inline-flex;align-items:center;justify-content:center;height:1.625rem;' +
-        'padding:0 .6875rem;border-radius:.375rem;font-size:.75rem;line-height:1rem;font-weight:600;white-space:nowrap;' +
+      '.pt-job-member-name{flex:none;font-family:var(--pt-mono);font-size:.75rem;font-weight:600;white-space:nowrap;}',
+      '.pt-job-member-meta{flex:1 1 auto;min-width:0;text-align:right;font-size:.6875rem;opacity:.68;' +
+        'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.pt-job-controls{flex:none;display:inline-flex;align-items:center;gap:.3125rem;margin-left:auto;}',
+      '.pt-job-btn{display:inline-flex;align-items:center;justify-content:center;height:1.5rem;' +
+        'padding:0 .5625rem;border-radius:.375rem;font-size:.75rem;line-height:1rem;font-weight:600;white-space:nowrap;' +
         'color:var(--pt-on-surface);box-shadow:inset 0 0 0 1px var(--pt-surface-line);' +
         'transition:background-color .12s ease,color .12s ease,box-shadow .12s ease;}',
       '.pt-job-btn:hover,.pt-job-btn:focus-visible{background:var(--pt-surface-hover);}',
@@ -2088,16 +2110,14 @@
       '.pt-job-btn[data-danger="1"]:hover,.pt-job-btn[data-danger="1"]:focus-visible{background:var(--pt-tint-critical);' +
         'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pt-critical) 55%,transparent);}',
       '.pt-job-btn:disabled{opacity:.42;cursor:default;background:transparent;}',
-      '.pt-job-select{height:1.625rem;max-width:12.5rem;padding:0 .5rem;border:none;border-radius:.375rem;font:inherit;font-size:.75rem;' +
+      '.pt-job-select{height:1.5rem;max-width:9.25rem;padding:0 .4375rem;border:none;border-radius:.375rem;font:inherit;font-size:.75rem;' +
         'line-height:1rem;font-weight:600;color:var(--pt-on-surface);background:var(--pt-surface);cursor:pointer;' +
         'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
         'box-shadow:inset 0 0 0 1px var(--pt-surface-line);transition:background-color .12s ease,box-shadow .12s ease;}',
       '.pt-job-select:hover,.pt-job-select:focus-visible{background:var(--pt-surface-hover);outline:none;}',
       '.pt-job-select:disabled{opacity:.42;cursor:default;background:transparent;}',
-      /* Narrow thread column: keep state + controls on one row and drop the metrics onto their own line. */
-      '@container (max-width:46rem){.pt-job-metrics{order:9;flex:1 1 100%;padding-left:0;}}',
-      /* Phone: state, then details, then actions, each on its own left-aligned line. */
-      '@container (max-width:30rem){.pt-job-controls{order:10;flex:1 1 100%;margin-left:0;}}',
+      /* Only wrap on genuinely narrow split/mobile viewports (<44rem). */
+      '@container (max-width:44rem){.pt-job-bar{flex-wrap:wrap;}.pt-job-controls{flex-wrap:wrap;}}',
 
       /* --- in-thread pinned status banner beneath thread header ------------- */
       '.pt-pin-bar{display:flex;flex-direction:column;background:var(--pt-sv);color:var(--pt-on-sv);' +
@@ -3423,6 +3443,17 @@
     return threadUiState.rootId;
   };
 
+  window.__pewterDraftKey = function (roomId) {
+    if (!roomId || !threadUiState.open || threadUiState.roomId !== roomId) return roomId;
+    if (threadUiState.mode === 'thread' && threadUiState.rootId) {
+      return roomId + '::' + threadUiState.rootId;
+    }
+    if (threadUiState.mode === 'create') {
+      return roomId + '::create';
+    }
+    return roomId;
+  };
+
   window.__pewterActiveThread = function (room) {
     if (!room || !window.__pewterActiveRootId(room.roomId)) return null;
     return ensureSdkThread(room, threadUiState.rootId);
@@ -4307,6 +4338,141 @@
       });
   }
 
+  function friendlyModelShortName(modelId) {
+    if (!modelId || typeof modelId !== 'string') return '';
+    var m = modelId.trim();
+    var known = {
+      'claude-opus-5-6': 'Opus 5.6',
+      'claude-opus-5-5': 'Opus 5.5',
+      'claude-sonnet-5-6': 'Sonnet 5.6',
+      'claude-sonnet-5-5': 'Sonnet 5.5',
+      'claude-fable-5-2': 'Fable 5.2',
+      'claude-haiku-5-5': 'Haiku 5.5',
+      'gemini-4-neon': 'Gemini Neon',
+      'gemini-4-carbon': 'Gemini Carbon',
+      'gemini-helium': 'Gemini Helium',
+      'gemini-4-hydrogen': 'Gemini Hydrogen',
+    };
+    return known[m] || m;
+  }
+
+  function buildCrewMemberButtonDom(entry, uiState, onPicked) {
+    var mPill = document.createElement('button');
+    mPill.type = 'button';
+    mPill.className = 'pt-job-member-pill';
+    var pillDotState =
+      entry.dotState ||
+      (entry.state === 'running' || entry.state === 'working'
+        ? 'running'
+        : entry.state === 'done' || entry.state === 'ended'
+          ? 'done'
+          : entry.state === 'failed' || entry.state === 'error'
+            ? 'failed'
+            : 'waiting');
+    var isEnded = entry.state === 'ended' || entry.state === 'done' || uiState === 'done';
+    mPill.setAttribute('data-pt-job-member', entry.name);
+    if (entry.mxid) mPill.setAttribute('data-mxid', entry.mxid);
+    mPill.setAttribute('data-state', pillDotState);
+    mPill.disabled = isEnded;
+    var mDot = document.createElement('span');
+    mDot.className = 'pewter-job-dot';
+    mDot.setAttribute('data-state', pillDotState);
+    var mName = document.createElement('span');
+    mName.className = 'pt-job-member-name';
+    mName.textContent = '@' + entry.name;
+    var mMeta = document.createElement('span');
+    mMeta.className = 'pt-job-member-meta';
+    var metaParts = [];
+    if (entry.isCoord) metaParts.push('coord');
+    if (entry.model) metaParts.push(friendlyModelShortName(entry.model) || entry.model);
+    else if (entry.state) metaParts.push(entry.state);
+    mMeta.textContent = metaParts.join(' · ');
+    mPill.appendChild(mDot);
+    mPill.appendChild(mName);
+    if (mMeta.textContent) mPill.appendChild(mMeta);
+    var tBits = [entry.name];
+    if (entry.mxid) tBits.push(entry.mxid);
+    if (entry.model) tBits.push(entry.model);
+    if (entry.state) tBits.push(entry.state);
+    if (!isEnded) tBits.push('click to mention');
+    mPill.title = tBits.join(' · ');
+    if (!isEnded) {
+      mPill.addEventListener('click', function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        var mentionToken = entry.localpart ? '@' + entry.localpart : '@' + entry.name;
+        insertDictatedText(mentionToken, { submit: false, trailingSpace: true });
+        if (typeof onPicked === 'function') onPicked();
+      });
+    }
+    return mPill;
+  }
+
+  function renderMembersSlot(slotEl, roomId, force) {
+    if (!slotEl) return;
+    var activeRoot =
+      threadUiState.open &&
+      threadUiState.mode === 'thread' &&
+      threadUiState.roomId === roomId &&
+      threadUiState.rootId
+        ? threadUiState.rootId
+        : '';
+    var job = activeRoot ? getJobStateForThread(roomId, activeRoot) : null;
+    var uiState = job ? normalizedJobUiState(job) : '';
+    var crewEntries = job ? collectJobCrewEntries(job, uiState) : [];
+    if (!job || crewEntries.length === 0) {
+      if (slotEl.dataset.pewterMembersSig !== '') {
+        slotEl.dataset.pewterMembersSig = '';
+        slotEl.innerHTML = '';
+        slotEl.style.display = 'none';
+      }
+      return;
+    }
+    var summary = formatJobMetricsSummary(job, uiState);
+    var sig =
+      activeRoot +
+      '|' +
+      uiState +
+      '|' +
+      summary +
+      '|' +
+      crewEntries
+        .map(function (c) {
+          return [c.name, c.mxid || '', c.model || '', c.state || ''].join(':');
+        })
+        .join(',');
+    if (!force && slotEl.dataset.pewterMembersSig === sig) return;
+    slotEl.dataset.pewterMembersSig = sig;
+    slotEl.style.display = 'block';
+
+    var box = document.createElement('div');
+    box.className = 'pt-members-crew';
+    box.setAttribute('data-pewter-ui', '1');
+    box.setAttribute('data-pewter-members-crew', '1');
+
+    var head = document.createElement('div');
+    head.className = 'pt-members-crew-head';
+    var hTitle = document.createElement('span');
+    hTitle.textContent = 'Thread Crew';
+    head.appendChild(hTitle);
+    if (summary) {
+      var hSub = document.createElement('span');
+      hSub.className = 'pt-members-crew-sub';
+      hSub.textContent = summary;
+      head.appendChild(hSub);
+    }
+    box.appendChild(head);
+
+    var list = document.createElement('div');
+    list.className = 'pt-members-crew-list';
+    crewEntries.forEach(function (entry) {
+      list.appendChild(buildCrewMemberButtonDom(entry, uiState));
+    });
+    box.appendChild(list);
+
+    slotEl.innerHTML = '';
+    slotEl.appendChild(box);
+  }
+
   function buildJobHeaderBarDom(roomId, rootId, job) {
     var uiState = normalizedJobUiState(job);
     var bar = document.createElement('div');
@@ -4351,47 +4517,46 @@
     var summary = formatJobMetricsSummary(job, uiState);
     var tip = formatJobMembersTooltip(job);
     var crewEntries = collectJobCrewEntries(job, uiState);
-    var hasCrewMxid = crewEntries.some(function (c) {
-      return Boolean(c.mxid);
-    });
-    if (hasCrewMxid || crewEntries.length > 0) {
-      var crewWrap = document.createElement('div');
-      crewWrap.className = 'pt-job-crew';
-      crewWrap.setAttribute('data-pt-job-crew', '1');
-      crewEntries.forEach(function (entry) {
-        var mPill = document.createElement('button');
-        mPill.type = 'button';
-        mPill.className = 'pt-job-member-pill';
-        var pillDotState = entry.dotState || (entry.state === 'running' || entry.state === 'working' ? 'running' : entry.state === 'done' || entry.state === 'ended' ? 'done' : 'waiting');
-        var isEnded = entry.state === 'ended' || entry.state === 'done' || uiState === 'done';
-        mPill.setAttribute('data-pt-job-member', entry.name);
-        if (entry.mxid) mPill.setAttribute('data-mxid', entry.mxid);
-        mPill.setAttribute('data-state', pillDotState);
-        mPill.disabled = isEnded;
-        var mDot = document.createElement('span');
-        mDot.className = 'pewter-job-dot';
-        mDot.setAttribute('data-state', pillDotState);
-        var mText = document.createElement('span');
-        mText.textContent = '@' + entry.name;
-        mPill.appendChild(mDot);
-        mPill.appendChild(mText);
-        var tBits = [entry.name];
-        if (entry.mxid) tBits.push(entry.mxid);
-        if (entry.model) tBits.push(entry.model);
-        if (entry.state) tBits.push(entry.state);
-        if (!isEnded) tBits.push('click to mention');
-        mPill.title = tBits.join(' · ');
-        if (!isEnded) {
-          mPill.addEventListener('click', function () {
-            var mentionToken = entry.localpart ? '@' + entry.localpart : '@' + entry.name;
-            insertDictatedText(mentionToken, { submit: false, trailingSpace: true });
-          });
-        }
-        crewWrap.appendChild(mPill);
+    var hasMultiCrew = crewEntries.length > 1 || (Array.isArray(job.members) && job.members.length > 0 && crewEntries.length > 0);
+    if (hasMultiCrew) {
+      var crewMenu = document.createElement('div');
+      crewMenu.className = 'pt-job-crew-menu';
+      crewMenu.setAttribute('data-pt-job-crew', '1');
+      var isOpen = threadUiState.crewMenuRootId === rootId;
+      var crewBtn = document.createElement('button');
+      crewBtn.type = 'button';
+      crewBtn.className = 'pt-job-crew-btn';
+      crewBtn.setAttribute('data-pt-crew-toggle', '1');
+      crewBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      crewBtn.title = tip ? tip + '\nClick to view & mention crew' : 'View & mention thread crew';
+      var crewBtnText = document.createElement('span');
+      crewBtnText.textContent = summary || crewEntries.length + ' agents';
+      crewBtn.appendChild(crewBtnText);
+      var crewChev = document.createElement('span');
+      crewChev.innerHTML = ptIcon(ICON_CHEVRON_BOTTOM, '');
+      crewBtn.appendChild(crewChev.firstElementChild || crewChev);
+      crewBtn.addEventListener('click', function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        threadUiState.crewMenuRootId = threadUiState.crewMenuRootId === rootId ? null : rootId;
+        renderMountedThreadSlots(true);
       });
-      bar.appendChild(crewWrap);
-    }
-    if (summary || tip) {
+      crewMenu.appendChild(crewBtn);
+
+      var popover = document.createElement('div');
+      popover.className = 'pt-job-crew-popover';
+      popover.setAttribute('data-pt-crew-popover', '1');
+      if (!isOpen) popover.setAttribute('hidden', '');
+      crewEntries.forEach(function (entry) {
+        popover.appendChild(
+          buildCrewMemberButtonDom(entry, uiState, function () {
+            threadUiState.crewMenuRootId = null;
+            renderMountedThreadSlots(true);
+          })
+        );
+      });
+      crewMenu.appendChild(popover);
+      bar.appendChild(crewMenu);
+    } else if (summary || tip) {
       var met = document.createElement('span');
       met.className = 'pt-job-metrics';
       met.textContent = summary;
@@ -6212,6 +6377,14 @@
     if (listSlot) {
       renderListSlot(listSlot, listSlot.getAttribute('data-pewter-list-slot') || threadUiState.roomId, !!force);
     }
+    var membersSlot = document.querySelector('[data-pewter-members-slot]');
+    if (membersSlot) {
+      renderMembersSlot(
+        membersSlot,
+        membersSlot.getAttribute('data-pewter-members-slot') || threadUiState.roomId,
+        !!force
+      );
+    }
   }
 
   /* ---- Navigation actions (open thread, new thread, list, pin, close) ------ */
@@ -6251,6 +6424,7 @@
       threadUiState.renamingRootId = null;
       threadUiState.renameDraft = '';
       threadUiState.renameFocusPending = false;
+      threadUiState.crewMenuRootId = null;
     }
     threadUiState.open = true;
     threadUiState.openedAt = Date.now();
@@ -6336,6 +6510,7 @@
     threadUiState.renamingRootId = null;
     threadUiState.renameDraft = '';
     threadUiState.renameFocusPending = false;
+    threadUiState.crewMenuRootId = null;
     threadUiState.showArchived = false;
     threadUiState.error = '';
     threadUiState.jobError = '';
@@ -6976,6 +7151,16 @@
   window.addEventListener('popstate', function () {
     scheduleThreadsUiSync();
   });
+
+  if (document && typeof document.addEventListener === 'function') {
+    document.addEventListener('click', function (ev) {
+      if (!threadUiState.crewMenuRootId) return;
+      var t = ev && ev.target;
+      if (t && t.closest && t.closest('[data-pt-job-crew]')) return;
+      threadUiState.crewMenuRootId = null;
+      renderMountedThreadSlots(true);
+    });
+  }
 
   window.addEventListener(
     'keydown',
