@@ -181,6 +181,51 @@ class WakerService(Live):
             t.join(5)
         self.assertEqual(out.getvalue(), "")
 
+    def test_startup_refreshes_room_settings_when_since_already_advanced(self):
+        state_file = Path(self.tmp.name) / "upgrade.json"
+        cfg = {"homeserver": self.url, "state_file": str(state_file), "humans": [self.adm],
+               "debounce_s": 0.1, "agents": {self.bee: {"token_env": "T_BEE", "default_wake": "mentions",
+                                                        "sink": {"type": "print"}}}}
+        # Set room settings BEFORE advancing `since`, then simulate an older waker having saved
+        # stale/unparsed settings (`wake: None`) at the latest `next_batch`.
+        self.cli(self.tbee, "set", "general", "--wake", "humans", "--thread-wake", "mentions")
+        with mock.patch.dict(os.environ, {"T_BEE": self.tbee}):
+            w0 = Waker(cfg, out=io.StringIO())
+            resp = w0.clients[self.bee].sync(None, 0)
+            w0.engine.ingest(self.bee, resp, time.time())
+            w0.engine.s["agents"][self.bee]["settings"][self.gen] = {"follow": True, "wake": None, "thread_wake": None}
+            w0.save()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"T_BEE": self.tbee}):
+            w = Waker(cfg, out=out)
+        t = threading.Thread(target=w.run, kwargs={"tick_s": 0.05, "timeout_ms": 300}, daemon=True)
+        t.start()
+        try:
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end:
+                with w.lock:
+                    st = w.engine.s["agents"][self.bee]["settings"].get(self.gen) or {}
+                if st.get("wake") == "humans" and st.get("thread_wake") == "mentions":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st.get("wake"), "humans")
+            self.assertEqual(st.get("thread_wake"), "mentions")
+            # Top-level human message wakes bee even without @mention; unmentioned thread reply does not.
+            root = self.F.say(self.gen, self.adm, "top level human note")
+            end2 = time.monotonic() + 2.0
+            while time.monotonic() < end2 and "1 new message" not in out.getvalue():
+                time.sleep(0.05)
+            self.assertIn("1 new message", out.getvalue())
+            out.truncate(0)
+            out.seek(0)
+            self.F.say(self.gen, self.adm, "thread follow-up without mention",
+                       **{"m.relates_to": {"rel_type": "m.thread", "event_id": root["event_id"]}})
+            time.sleep(0.4)
+            self.assertEqual(out.getvalue(), "")
+        finally:
+            w.stop()
+            t.join(5)
+
 
 class CLI(Live):
     def test_post_mentions_and_thread(self):

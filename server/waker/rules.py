@@ -208,6 +208,19 @@ class Engine:
 
     # -- ingest -----------------------------------------------------------------------
 
+    def apply_room_settings(self, agent: str, room: str, content: dict | None) -> None:
+        A = self._agent(agent)
+        if content is None:
+            A["settings"].pop(room, None)
+            return
+        entry = {"follow": content.get("follow", True)}
+        for k in ("wake", "thread_wake"):
+            try:
+                entry[k] = parse_wake(content.get(k))
+            except ValueError:
+                entry[k] = None     # a bad setting falls back to config; `pewter set` validates first
+        A["settings"][room] = entry
+
     def ingest(self, agent: str, sync: dict, now: float) -> None:
         """One /sync response for one agent. The first sync (no since token yet) only learns where
         things stand: history never wakes anyone."""
@@ -250,14 +263,7 @@ class Engine:
                     if ev.get("type") == "m.fully_read":
                         self._read(agent, room, (ev.get("content") or {}).get("event_id"))
                     elif ev.get("type") == SETTINGS_TYPE:
-                        c = ev.get("content", {})
-                        entry = {"follow": c.get("follow", True)}
-                        for k in ("wake", "thread_wake"):
-                            try:
-                                entry[k] = parse_wake(c.get(k))
-                            except ValueError:
-                                entry[k] = None     # a bad setting falls back to config; `pewter set` validates first
-                        A["settings"][room] = entry
+                        self.apply_room_settings(agent, room, ev.get("content", {}))
             in_room = self.observer_in_room(agent, room)
             for ev in r.get("ephemeral", {}).get("events", []):
                 if ev.get("type") == "m.receipt" and in_room:

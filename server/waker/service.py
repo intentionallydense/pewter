@@ -32,7 +32,7 @@ import traceback
 from pathlib import Path
 
 from .matrix import Matrix, MatrixError
-from .rules import Engine
+from .rules import SETTINGS_TYPE, Engine
 from .sinks import SinkError, deliver, is_busy
 
 SYNC_FILTER = {"presence": {"not_types": ["*"]},
@@ -75,9 +75,21 @@ class Waker:
     def sync_loop(self, agent: str, timeout_ms: int = 30000):
         mx, backoff = self.clients[agent], 1
         obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
+        refreshed_settings = obs
         while not self.stopping.is_set():
             try:
                 since = self.engine.s["agents"][agent]["since"]
+                if not refreshed_settings:
+                    if since is not None:
+                        # An older waker may have consumed a SETTINGS_TYPE account_data event with
+                        # fields/modes it couldn't parse yet and advanced `since` past it; re-read
+                        # per-room settings once on resumed startup so upgrades stay authoritative.
+                        loaded = [(r, mx.account_data(SETTINGS_TYPE, r)) for r in mx.joined_rooms()]
+                        with self.lock:
+                            for r, st in loaded:
+                                self.engine.apply_room_settings(agent, r, st)
+                            self.save()
+                    refreshed_settings = True
                 resp = mx.sync(since, timeout_ms, SYNC_FILTER)
                 if self.stopping.is_set():
                     break
