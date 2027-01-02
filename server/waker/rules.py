@@ -58,6 +58,7 @@ ROOM_HOP_S = 1800       # room/thread hop count resets after 30 min idle so room
 DEBOUNCE = 4.0
 MAX_DEBOUNCE = 30.0     # hard ceiling on sliding debounce + typing hold from first queued item
 MAX_BUSY_HOLD = 900.0   # hard ceiling on holding wakes while a target T3 thread is mid-turn (15 min)
+LATCH_TTL_S = 300.0     # unread room latch expires after 5 min so a missed wake never blackholes a room forever
 TYPING_TTL = 25.0       # Matrix typing notifications default to ~30s client timeout
 STALE_S = 3600          # older events never wake: backfill, imports with original timestamps, a waker back from a long outage
 KEEP_EVENTS = 5000
@@ -119,10 +120,11 @@ class Engine:
             self._agent(a)
 
     def _agent(self, a: str) -> dict:
-        A = self.s["agents"].setdefault(a, {"since": None, "read": {}, "woken": {}, "settings": {}, "direct": [],
-                                               "pending": None, "digest": None, "delivered": [], "held": 0, "log": [],
-                                               "invites": []})
+        A = self.s["agents"].setdefault(a, {"since": None, "read": {}, "woken": {}, "woken_at": {}, "settings": {},
+                                               "direct": [], "pending": None, "digest": None, "delivered": [],
+                                               "held": 0, "log": [], "invites": []})
         A.setdefault("invites", [])     # state files from before invites were handled
+        A.setdefault("woken_at", {})
         return A
 
     # -- settings -------------------------------------------------------------------
@@ -406,6 +408,7 @@ class Engine:
         A = self.s["agents"][agent]
         A["read"][room] = max(A["read"].get(room, 0), i)
         A["woken"][room] = max(A["woken"].get(room, 0), i)
+        A.get("woken_at", {}).pop(room, None)
 
     def _ligand_spawns(self, agent: str, body: str) -> list[str]:
         """Extract `@ligand:<project>` targets, excluding `@ligand:<homeserver>` plain MXID mentions."""
@@ -515,6 +518,7 @@ class Engine:
                     # so finishing a turn with `pewter post` never leaves the room permanently latched.
                     if A.get("pending") is None:
                         A["read"][room] = max(A["read"].get(room, 0), A["woken"].get(room, 0))
+                        A.get("woken_at", {}).pop(room, None)
                 A.setdefault("threads", {})[job_scope] = now
                 if not thread and sender == agent:
                     A.setdefault("roots", {})[job_scope] = now
@@ -534,8 +538,13 @@ class Engine:
         is_mention = countable and self._mentions(agent, c)
         is_human_room = countable and self._room_mention(c) and self.is_human(sender) and not dm
         bypass_cursor = bool(spawns) or (is_lig and (bool(job_info) or tracked_lig_thread or is_mention))
-        if (not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room)
-                or (not bypass_cursor and self._latch_until_read(agent) and A["woken"].get(room, 0) > A["read"].get(room, 0))):
+        if not countable or i <= A["woken"].get(room, 0) or self.s["quiet"].get(room):
+            return
+        if (not bypass_cursor and self._latch_until_read(agent)
+                and A["woken"].get(room, 0) > A["read"].get(room, 0)
+                and now - float(A.get("woken_at", {}).get(room, 0.0)) < LATCH_TTL_S):
+            self._log(agent, now, "suppressed", "latched",
+                      [{"room": room, "event_id": eid, "sender": sender}], [])
             return
         ts = ev.get("origin_server_ts")
         if ts is not None and ts / 1000 < now - self.stale:
@@ -759,6 +768,7 @@ class Engine:
                 for it in items:
                     if not it.get("invite"):
                         A["woken"][it["room"]] = max(A["woken"].get(it["room"], 0), it["idx"])
+                        A.setdefault("woken_at", {})[it["room"]] = now
                 job = self._job(agent, items, w["reasons"], slot == "digest", A["held"])
                 A["held"] = 0
                 self._log(agent, now, "delivered", None, items, w["reasons"])

@@ -2,7 +2,7 @@
 import unittest
 
 from waker.rules import (CARRY_S, CREATOR_PL, HOP_LIMIT, IDENTITY_TYPE, JOB_HOP_LIMIT, JOB_TYPE,
-                         MENTION_HOP_LIMIT, QUIET_TYPE, RATE_N, ROOM_HOP_S, SETTINGS_TYPE, Engine, clean,
+                         LATCH_TTL_S, MENTION_HOP_LIMIT, QUIET_TYPE, RATE_N, ROOM_HOP_S, SETTINGS_TYPE, Engine, clean,
                          ligand_spawn_allowed, parse_wake)
 
 S = ":pewter.test"
@@ -301,6 +301,22 @@ class Debounce(Sim):
         self.mark_read(BEE, GEN, e3)
         self.post(GEN, ADM, "@bee fourth after read", mentions=[BEE], to=(BEE,))
         self.assertEqual(len(self.jobs(BEE)), 1)
+
+    def test_room_latch_logs_suppression_and_expires_after_ttl(self):
+        self.post(GEN, ADM, "@bee first", mentions=[BEE], to=(BEE,))
+        self.assertEqual(len(self.jobs(BEE)), 1)
+        self.now += 60
+        e2 = self.post(GEN, ADM, "@bee second while latched", mentions=[BEE], to=(BEE,))
+        self.assertEqual(self.jobs(BEE), [])
+        last_log = self.e.s["agents"][BEE]["log"][-1]
+        self.assertEqual((last_log["status"], last_log["why"], last_log["events"]),
+                         ("suppressed", "latched", [e2["event_id"]]))
+        # After LATCH_TTL_S without read advancing (e.g. single-room read elsewhere or missed wake),
+        # the stale latch expires rather than blackholing the room for hours:
+        self.now += LATCH_TTL_S
+        e3 = self.post(GEN, ADM, "@bee third after ttl", mentions=[BEE], to=(BEE,))
+        [j] = self.jobs(BEE)
+        self.assertEqual(j["events"][-1]["event_id"], e3["event_id"])
 
 
 class Guards(Sim):
